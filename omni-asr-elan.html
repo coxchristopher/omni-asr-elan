@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Omnilingual-ASR Speech Recognition</title>
+</head>
+<body>
+    <h2>Omnilingual-ASR Local Recognizer for ELAN</h2>
+    <p>Applies a fine-tuned (or pretrained) Meta <strong>Omnilingual-ASR</strong> CTC or LLM checkpoint to every annotation on an input tier and writes the predicted transcriptions to a new tier.</p>
+    <h3>Parameters</h3>
+    <ul>
+        <li><strong>Input audio file (<code>source</code>):</strong> Recording associated with the transcript.</li>
+        <li><strong>Input tier (<code>input_tier</code>):</strong> Segmented tier whose annotation intervals will be transcribed.</li>
+        <li><strong>Base model (<code>base_model</code>):</strong> Base Omnilingual-ASR architecture used when fine-tuning (e.g., <code>omniASR_CTC_300M_v2</code> or <code>omniASR_LLM_1B_v2</code>).</li>
+        <li><strong>Fine-tuned checkpoint (<code>checkpoint</code>):</strong> Consolidated <code>.pt</code> file, or any shard <code>.pt</code> / <code>model.yaml</code> inside a <code>fairseq2</code> <code>checkpoints/step_XXXX/model/</code> folder. Leave empty to run the unmodified base model.</li>
+        <li><strong>Language (<code>language</code>):</strong> Optional <code>lang_Script</code> tag (e.g., <code>eng_Latn</code>, <code>srs_Latn</code>) for LLM conditioning.</li>
+    </ul>
+</body>
+</html>

@@ -1,0 +1,20 @@
+# Virtual environments & Python bytecode
+.venv-*/
+venv-*/
+__pycache__/
+*.py[cod]
+
+# PyInstaller & packaging outputs
+build/
+dist/
+release/
+
+# Large local model checkpoints (keep out of standard Git commits; see Step 5)
+*.pt
+*.bin
+*.safetensors
+*.eaf.bak
+
+# OS metadata
+.DS_Store
+Thumbs.db

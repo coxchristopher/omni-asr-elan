@@ -1,0 +1,286 @@
+name: Build Standalone Multi-Arch ELAN Recognizers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. macOS & Linux Matrix (x64 + ARM64)
+  # ---------------------------------------------------------------------------
+  build-unix:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS Apple Silicon (arm64) - primary prebuilt fairseq2n target
+          - target_name: macos-arm64
+            runner: macos-15
+            python_version: "3.11"
+            experimental: false
+
+          # macOS Intel (x86_64) - compiles fairseq2n from source if no wheel
+          - target_name: macos-x64
+            runner: macos-15-intel
+            python_version: "3.11"
+            experimental: true
+
+          # Linux Intel/AMD (x86_64) - older glibc baseline for broad distro support
+          - target_name: linux-x64
+            runner: ubuntu-22.04
+            python_version: "3.11"
+            experimental: false
+
+          # Linux ARM64 (aarch64)
+          - target_name: linux-arm64
+            runner: ubuntu-22.04-arm
+            python_version: "3.11"
+            experimental: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python_version }}
+
+      - name: Install Linux build & runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libsndfile1 libsndfile1-dev ffmpeg \
+            build-essential cmake ninja-build binutils zip
+
+      - name: Install macOS build & runtime libraries
+        if: runner.os == 'macOS'
+        run: |
+          brew install libsndfile ffmpeg cmake ninja
+
+      - name: Build standalone binary and ELAN zip
+        env:
+          PYTHON_BIN: python
+        run: |
+          chmod +x build_unix.sh
+          ./build_unix.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recognizer-${{ matrix.target_name }}
+          path: release/*.zip
+          retention-days: 5
+
+  # ---------------------------------------------------------------------------
+  # 2. Windows Matrix (x64 + ARM64)
+  #    Note: `windows-11-arm` is free on public repositories (or GitHub Team/
+  #    Enterprise larger runners for private repositories).
+  # ---------------------------------------------------------------------------
+  build-windows:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_name: windows-x64
+            runner: windows-latest
+            arch: x64
+            python_version: "3.11"
+            experimental: true
+
+          - target_name: windows-arm64
+            runner: windows-11-arm
+            arch: arm64
+            python_version: "3.11"
+            experimental: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python_version }}
+          architecture: ${{ matrix.arch }}
+
+      - name: Install FFmpeg & libsndfile via vcpkg (for Windows ARM64 / C++ fallback)
+        shell: pwsh
+        run: |
+          # Download static Windows ffmpeg build matching target architecture if needed
+          $arch = "${{ matrix.arch }}"
+          $ffDir = "$env:RUNNER_TEMP\ffmpeg_bin"
+          New-Item -ItemType Directory -Force -Path $ffDir | Out-Null
+          if ($arch -eq "arm64") {
+            $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-winarm64-gpl.zip"
+          } else {
+            $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          }
+          try {
+            Invoke-WebRequest -Uri $url -OutFile "$ffDir\ffmpeg.zip" -UseBasicParsing
+            Expand-Archive -Path "$ffDir\ffmpeg.zip" -DestinationPath $ffDir -Force
+            $exe = Get-ChildItem -Path $ffDir -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+            if ($exe) {
+              echo "BUNDLE_FFMPEG_PATH=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+          } catch {
+            Write-Warning "Could not download BtbN FFmpeg ($url); relying on imageio-ffmpeg."
+          }
+
+          # Install libsndfile via vcpkg in case fairseq2n compiles from source
+          if ($env:VCPKG_INSTALLATION_ROOT) {
+            $triplet = if ($arch -eq "arm64") { "arm64-windows" } else { "x64-windows" }
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libsndfile:$triplet"
+            echo "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
+            echo "VCPKG_TARGET_TRIPLET=$triplet" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+
+      - name: Build standalone .exe and ELAN zip with MSVC environment
+        shell: cmd
+        env:
+          TARGET_WIN_ARCH: ${{ matrix.arch }}
+        run: |
+          :: Initialize MSVC C++ compiler tools (x64 or arm64) if Visual Studio is installed
+          IF EXIST "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" (
+            IF /I "${{ matrix.arch }}"=="arm64" (
+              CALL "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" arm64
+            ) ELSE (
+              CALL "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+            )
+          )
+          CALL build_windows.bat
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recognizer-${{ matrix.target_name }}
+          path: release/*.zip
+          retention-days: 5
+
+  # ---------------------------------------------------------------------------
+  # 3. Assemble "Universal" Multi-Arch ELAN Extension Folders (macOS & Windows)
+  #    Combines x64 + arm64 binaries behind a tiny CPU-detecting dispatcher so
+  #    non-technical users don't have to know whether their Mac/PC is Intel or ARM.
+  # ---------------------------------------------------------------------------
+  package-universal-bundles:
+    name: Assemble Universal Multi-Arch Bundles
+    needs: [build-unix, build-windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all built platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_artifacts
+
+      - name: Build Universal macOS & Universal Windows ELAN zips
+        run: |
+          set -euo pipefail
+          mkdir -p universal_out unpack_tmp
+
+          # Extract every zip we received
+          find downloaded_artifacts -name "*.zip" | while read -r z; do
+            unzip -q -o "$z" -d unpack_tmp/
+          done
+
+          # ---- A. macOS Universal Folder (arm64 + x64 auto-dispatch) ----
+          if [ -d "unpack_tmp/omni-asr-elan-macos-arm64" ] || [ -d "unpack_tmp/omni-asr-elan-macos-x64" ]; then
+            MAC_UNI="universal_out/omni-asr-elan-macos-universal"
+            mkdir -p "$MAC_UNI"
+            cp omni-asr-elan.html "$MAC_UNI/"
+
+            if [ -f "unpack_tmp/omni-asr-elan-macos-arm64/omni-asr-elan" ]; then
+              cp "unpack_tmp/omni-asr-elan-macos-arm64/omni-asr-elan" "$MAC_UNI/omni-asr-elan-arm64"
+              chmod +x "$MAC_UNI/omni-asr-elan-arm64"
+            fi
+            if [ -f "unpack_tmp/omni-asr-elan-macos-x64/omni-asr-elan" ]; then
+              cp "unpack_tmp/omni-asr-elan-macos-x64/omni-asr-elan" "$MAC_UNI/omni-asr-elan-x64"
+              chmod +x "$MAC_UNI/omni-asr-elan-x64"
+            fi
+
+            cat > "$MAC_UNI/omni-asr-elan" <<'EOF'
+          #!/bin/bash
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ] && [ -x "$DIR/omni-asr-elan-arm64" ]; then
+              exec "$DIR/omni-asr-elan-arm64" "$@"
+          elif [ -x "$DIR/omni-asr-elan-x64" ]; then
+              exec "$DIR/omni-asr-elan-x64" "$@"
+          elif [ -x "$DIR/omni-asr-elan-arm64" ]; then
+              exec "$DIR/omni-asr-elan-arm64" "$@"
+          else
+              echo "ERROR: No compatible macOS omni-asr-elan binary found for $ARCH."
+              exit 1
+          fi
+          EOF
+            sed -i 's/^          //' "$MAC_UNI/omni-asr-elan"
+            chmod +x "$MAC_UNI/omni-asr-elan"
+            cp omni-asr-elan.cmdi "$MAC_UNI/"
+
+            (cd universal_out && zip -r omni-asr-elan-macos-universal.zip omni-asr-elan-macos-universal)
+          fi
+
+          # ---- B. Windows Universal Folder (arm64 + x64 auto-dispatch) ----
+          if [ -d "unpack_tmp/omni-asr-elan-windows-arm64" ] || [ -d "unpack_tmp/omni-asr-elan-windows-x64" ]; then
+            WIN_UNI="universal_out/omni-asr-elan-windows-universal"
+            mkdir -p "$WIN_UNI"
+            cp omni-asr-elan.html "$WIN_UNI/"
+
+            if [ -f "unpack_tmp/omni-asr-elan-windows-arm64/omni-asr-elan.exe" ]; then
+              cp "unpack_tmp/omni-asr-elan-windows-arm64/omni-asr-elan.exe" "$WIN_UNI/omni-asr-elan-arm64.exe"
+            fi
+            if [ -f "unpack_tmp/omni-asr-elan-windows-x64/omni-asr-elan.exe" ]; then
+              cp "unpack_tmp/omni-asr-elan-windows-x64/omni-asr-elan.exe" "$WIN_UNI/omni-asr-elan-x64.exe"
+            fi
+
+            cat > "$WIN_UNI/omni-asr-elan-dispatch.bat" <<'EOF'
+          @echo off
+          SETLOCAL
+          SET "DIR=%~dp0"
+          SET "ARCH=%PROCESSOR_ARCHITECTURE%"
+          IF DEFINED PROCESSOR_ARCHITEW6432 SET "ARCH=%PROCESSOR_ARCHITEW6432%"
+          IF /I "%ARCH%"=="ARM64" (
+              IF EXIST "%DIR%omni-asr-elan-arm64.exe" (
+                  "%DIR%omni-asr-elan-arm64.exe" %*
+                  EXIT /B %ERRORLEVEL%
+              )
+          )
+          IF EXIST "%DIR%omni-asr-elan-x64.exe" (
+              :: Runs natively on Intel/AMD x64 and transparently via Prism on Windows 11 ARM64
+              "%DIR%omni-asr-elan-x64.exe" %*
+              EXIT /B %ERRORLEVEL%
+          )
+          echo ERROR: No compatible Windows omni-asr-elan executable found!
+          EXIT /B 1
+          EOF
+            sed -i 's/^          //' "$WIN_UNI/omni-asr-elan-dispatch.bat"
+
+            # Point runWin in the universal folder's CMDI to the architecture dispatcher
+            sed 's|runWin="omni-asr-elan.exe"|runWin="cmd.exe /c omni-asr-elan-dispatch.bat"|g' \
+                omni-asr-elan.cmdi > "$WIN_UNI/omni-asr-elan.cmdi"
+
+            (cd universal_out && zip -r omni-asr-elan-windows-universal.zip omni-asr-elan-windows-universal)
+          fi
+
+      - name: Upload Universal Bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: recognizer-universal-bundles
+          path: universal_out/*.zip
+          retention-days: 5
+
+      - name: Attach all archives to GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            downloaded_artifacts/**/*.zip
+            universal_out/*.zip

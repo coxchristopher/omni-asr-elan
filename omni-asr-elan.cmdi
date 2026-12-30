@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Anything outside of the RECOGNIZER element can be left untouched -->
+<CMD CMDVersion="1.1" xmlns="http://www.clarin.eu/cmd/"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.clarin.eu/cmd/ http://catalog.clarin.eu/ds/ComponentRegistry/rest/registry/profiles/clarin.eu:cr1:p_1430905751617/xsd">
+    <Header></Header>
+    <Resources>
+        <ResourceProxyList></ResourceProxyList>
+        <JournalFileProxyList></JournalFileProxyList>
+        <ResourceRelationList></ResourceRelationList>
+    </Resources>
+    <Components>
+        <RECOGNIZER>
+            <recognizer recognizerType="local"
+                runLinux="./omni-asr-elan"
+                runMac="./omni-asr-elan"
+                runWin="omni-asr-elan.exe"
+                info="Omnilingual-ASR speech recognition">Omnilingual_ASR_Speech_Recognition</recognizer>
+
+            <documentation>omni-asr-elan.html</documentation>
+
+            <input level="basic" type="audio" optional="false"
+                info="Input audio file">source</input>
+
+            <input level="basic" type="tier" optional="false"
+                info="Input tier containing annotations to transcribe">input_tier</input>
+
+            <textparam level="basic"
+                convoc="omniASR_CTC_300M_v2 omniASR_CTC_1B_v2 omniASR_CTC_3B_v2 omniASR_CTC_7B_v2 omniASR_LLM_300M_v2 omniASR_LLM_1B_v2 omniASR_LLM_3B_v2 omniASR_LLM_7B_v2 omniASR_LLM_Unlimited_300M_v2 omniASR_LLM_Unlimited_1B_v2 omniASR_LLM_Unlimited_3B_v2 omniASR_LLM_Unlimited_7B_v2 omniASR_CTC_300M omniASR_CTC_1B omniASR_CTC_3B omniASR_CTC_7B omniASR_LLM_300M omniASR_LLM_1B omniASR_LLM_3B omniASR_LLM_7B"
+                default="omniASR_CTC_300M_v2"
+                info="Base Omnilingual-ASR architecture (must match the fine-tuned checkpoint)">base_model</textparam>
+
+            <input level="basic" type="auxiliary" optional="true"
+                info="Fine-tuned checkpoint (leave empty to use bundled default.pt or base model)">checkpoint</input>
+
+            <textparam level="basic" optional="true" default=""
+                info="Target language_script code for LLM conditioning (e.g., eng_Latn, srs_Latn; optional)">language</textparam>
+
+            <!-- Post-processing options: English span tagging, capitalization, and pause markers -->
+            <textparam level="basic" optional="true" default=""
+                info="Opening tag for English word sequences (e.g., [e] or « ; leave empty to disable)">english_open_tag</textparam>
+
+            <textparam level="basic" optional="true" default=""
+                info="Closing tag for English word sequences (e.g., [/e] or » ; leave empty to disable)">english_close_tag</textparam>
+
+            <textparam level="basic"
+                convoc="Off ProperNouns SentencesAndProperNouns"
+                default="Off"
+                info="Restore capitalization for English proper nouns and 'I'">capitalize_english</textparam>
+
+            <textparam level="basic" optional="true" default=""
+                info="Symbol for syllable-length pauses inside utterances (e.g., [.] ; leave empty to disable)">short_pause_marker</textparam>
+
+            <textparam level="basic" optional="true" default=""
+                info="Symbol for longer pauses inside utterances (e.g., [..] ; leave empty to disable)">long_pause_marker</textparam>
+
+            <numparam level="advanced" type="int" min="1" max="32" default="4"
+                info="Inference batch size (number of annotations per batch)">batch_size</numparam>
+
+            <textparam level="advanced"
+                convoc="auto cuda mps cpu"
+                default="auto"
+                info="Compute device for inference">device</textparam>
+
+            <output level="basic" type="tier" optional="false"
+                mimetypes="text/xml"
+                info="Output recognized segments">output_tier</output>
+        </RECOGNIZER>
+    </Components>
+</CMD>

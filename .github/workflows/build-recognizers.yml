@@ -152,8 +152,8 @@ jobs:
           set -euo pipefail
           mkdir -p release_out unpack_tmp
 
-          shopt -s nullglob
-          zips=(downloaded_artifacts/**/*.zip downloaded_artifacts/*.zip)
+          shopt -s nullglob globstar
+          zips=(downloaded_artifacts/**/*.zip)
           if [ "${#zips[@]}" -eq 0 ]; then
             echo "No platform zip artifacts were produced; skipping bundle assembly."
             exit 0
@@ -164,10 +164,18 @@ jobs:
             # Copy standalone Unix zips directly into release_out/
             case "$base" in
               omni-asr-elan-linux-*.zip|omni-asr-elan-macos-*.zip)
-                cp -f "$z" "release_out/$base"
+                mv -f "$z" "release_out/$base"
+                z="release_out/$base"
                 ;;
             esac
-            unzip -q -o "$z" -d unpack_tmp/
+            # Info-ZIP `unzip` returns 1 for non-fatal warnings (e.g., backslash path
+            # separators in Windows PowerShell Compress-Archive zips); fail only on >=2.
+            rc=0
+            unzip -q -o "$z" -d unpack_tmp/ || rc=$?
+            if [ "$rc" -gt 1 ]; then
+              echo "ERROR: unzip failed on $z with exit code $rc"
+              exit "$rc"
+            fi
           done
 
           # Pack standalone Linux bundles as `.tar.gz` payloads inside the Windows folders
@@ -179,6 +187,7 @@ jobs:
               -C unpack_tmp omni-asr-elan-linux-x64
             rm -f "unpack_tmp/omni-asr-elan-windows-x64/.windows_wsl_bridge"
             (cd unpack_tmp && zip -ry "../release_out/omni-asr-elan-windows-x64.zip" omni-asr-elan-windows-x64)
+            rm -rf "unpack_tmp/omni-asr-elan-linux-x64"
           fi
 
           if [ -f "unpack_tmp/omni-asr-elan-windows-arm64/.windows_wsl_bridge" ] && [ -d "unpack_tmp/omni-asr-elan-linux-arm64" ]; then
@@ -188,6 +197,7 @@ jobs:
               -C unpack_tmp omni-asr-elan-linux-arm64
             rm -f "unpack_tmp/omni-asr-elan-windows-arm64/.windows_wsl_bridge"
             (cd unpack_tmp && zip -ry "../release_out/omni-asr-elan-windows-arm64.zip" omni-asr-elan-windows-arm64)
+            rm -rf "unpack_tmp/omni-asr-elan-linux-arm64"
           fi
 
           # ---- A. macOS Universal Folder (arm64 + x64 auto-dispatch) ----
@@ -198,12 +208,12 @@ jobs:
 
             if [ -d "unpack_tmp/omni-asr-elan-macos-arm64" ]; then
               mkdir -p "$MAC_UNI/_arm64"
-              cp -a "unpack_tmp/omni-asr-elan-macos-arm64/." "$MAC_UNI/_arm64/"
+              cp -al "unpack_tmp/omni-asr-elan-macos-arm64/." "$MAC_UNI/_arm64/"
               chmod +x "$MAC_UNI/_arm64/omni-asr-elan"
             fi
             if [ -d "unpack_tmp/omni-asr-elan-macos-x64" ]; then
               mkdir -p "$MAC_UNI/_x64"
-              cp -a "unpack_tmp/omni-asr-elan-macos-x64/." "$MAC_UNI/_x64/"
+              cp -al "unpack_tmp/omni-asr-elan-macos-x64/." "$MAC_UNI/_x64/"
               chmod +x "$MAC_UNI/_x64/omni-asr-elan"
             fi
 
@@ -227,7 +237,7 @@ jobs:
             cp omni-asr-elan.cmdi "$MAC_UNI/"
 
             (cd release_out && zip -ry omni-asr-elan-macos-universal.zip omni-asr-elan-macos-universal)
-            rm -rf "$MAC_UNI"
+            rm -rf "$MAC_UNI" "unpack_tmp/omni-asr-elan-macos-arm64" "unpack_tmp/omni-asr-elan-macos-x64"
           fi
 
           # ---- B. Windows Universal Folder (arm64 + x64 auto-dispatch) ----
@@ -238,11 +248,11 @@ jobs:
 
             if [ -f "release_out/omni-asr-elan-windows-arm64.zip" ]; then
               mkdir -p "$WIN_UNI/_arm64"
-              cp -a "unpack_tmp/omni-asr-elan-windows-arm64/." "$WIN_UNI/_arm64/"
+              cp -al "unpack_tmp/omni-asr-elan-windows-arm64/." "$WIN_UNI/_arm64/"
             fi
             if [ -f "release_out/omni-asr-elan-windows-x64.zip" ]; then
               mkdir -p "$WIN_UNI/_x64"
-              cp -a "unpack_tmp/omni-asr-elan-windows-x64/." "$WIN_UNI/_x64/"
+              cp -al "unpack_tmp/omni-asr-elan-windows-x64/." "$WIN_UNI/_x64/"
             fi
 
             cat > "$WIN_UNI/omni-asr-elan-dispatch.bat" <<'EOF'

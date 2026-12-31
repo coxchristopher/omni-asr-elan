@@ -80,16 +80,21 @@ if ! python -m pip install omnilingual-asr; then
     git clone --depth 1 --branch "$FS2_TAG" --recurse-submodules \
         https://github.com/facebookresearch/fairseq2.git "$TMP_FS2/fairseq2"
 
+    # Optional: avoid Torch's NumPy warning during CMake configuration
+    python -m pip install "numpy<2.3" || python -m pip install numpy
+
     (
         cd "$TMP_FS2/fairseq2/native"
         cmake -GNinja -B build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON \
             -DPython3_EXECUTABLE="$(command -v python)"
         cmake --build build
         cd python
         python -m pip install . --no-build-isolation --no-deps
     )
+
     python -m pip install "$TMP_FS2/fairseq2" --no-deps
     rm -rf "$TMP_FS2"
 

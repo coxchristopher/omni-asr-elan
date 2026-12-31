@@ -51,7 +51,7 @@ IF ERRORLEVEL 1 (
     IF ERRORLEVEL 1 EXIT /B 1
 
     PUSHD "%TEMP%\fairseq2_src\native"
-    cmake -GNinja -B build -DCMAKE_BUILD_TYPE=Release -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON -DPython3_EXECUTABLE="%BUILD_VENV%\Scripts\python.exe"
+    cmake -GNinja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON -DPython3_EXECUTABLE="%BUILD_VENV%\Scripts\python.exe"
     cmake --build build
     IF ERRORLEVEL 1 (
         POPD

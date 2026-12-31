@@ -160,6 +160,9 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
         unset CONDA_DEFAULT_ENV || true
         export CMAKE_POLICY_VERSION_MINIMUM=3.5
         VENDORED_ZIP_INC="$TMP_FS2/fairseq2/native/third-party/zip/src"
+        VENDORED_PROTOBUF_INC="$TMP_FS2/fairseq2/native/third-party/sentencepiece/third_party/protobuf-lite"
+        VENDORED_FMT_INC="$TMP_FS2/fairseq2/native/third-party/fmt/include"
+        VENDORED_INC_FLAGS="-I${VENDORED_PROTOBUF_INC} -I${VENDORED_FMT_INC} -I${VENDORED_ZIP_INC}"
 
         EXTRA_CMAKE_ARGS=()
         if [ -n "${CMAKE_PREFIX_PATH:-}" ]; then
@@ -171,13 +174,14 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
                 "-DCMAKE_CXX_COMPILER=/usr/bin/clang++"
             )
         fi
-        # Prepend -I<third-party/zip/src> so Homebrew's /usr/local/include/zip.h (libzip)
-        # on macOS Intel runners cannot shadow fairseq2n's vendored kuba--/zip header!
+        # Prepend -I flags for fairseq2n's vendored protobuf-lite, fmt, and zip headers
+        # so system/Homebrew (/usr/local/include/zip.h) or Conda (.venv/include/google/protobuf)
+        # headers passed via `-isystem` cannot shadow fairseq2n's submodules!
         cmake -GNinja -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_C_FLAGS="-I${VENDORED_ZIP_INC}" \
-            -DCMAKE_CXX_FLAGS="-I${VENDORED_ZIP_INC}" \
+            -DCMAKE_C_FLAGS="${VENDORED_INC_FLAGS}" \
+            -DCMAKE_CXX_FLAGS="${VENDORED_INC_FLAGS}" \
             -DFAIRSEQ2N_SUPPORT_IMAGE=OFF \
             -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON \
             -DPython3_EXECUTABLE="$(command -v python)" \
@@ -254,8 +258,8 @@ elif [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "torchaudio==${TORCH_VER}"
 fi
 
-# Always ensure NumPy >=2.0,<2.3 on non-Conda builds (including linux-x64!) so
-# pyarrow 20+ does not fail with `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4`.
+# Ensure NumPy >=2.0,<2.3 on non-Conda builds (including linux-x64!) so
+# pyarrow 20+ does not fail with `ImportError: pyarrow requires NumPy 2.0 or newer`.
 if [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "numpy>=2.0,<2.3"
 fi

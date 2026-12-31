@@ -103,6 +103,16 @@ if ! python -m pip install omnilingual-asr; then
     python -m pip install pyarrow soundfile safetensors sentencepiece einops omegaconf PyYAML retrying
 fi
 
+# Align torchaudio ABI with the installed torch version (e.g., 2.8.0) and
+# verify core imports before running PyInstaller.
+TORCH_VER="$(python -c "import torch; print(torch.__version__.split('+')[0])")"
+if [ "$OS_LABEL" = "linux" ] && [ "${USE_CUDA:-0}" != "1" ]; then
+    python -m pip install --no-deps "torchaudio==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cpu || true
+else
+    python -m pip install --no-deps "torchaudio==${TORCH_VER}" || true
+fi
+python -c "import torch, torchaudio, fairseq2, omnilingual_asr; print('Imports OK:', torch.__version__, torchaudio.__version__)"
+
 python -m pip install \
     pydub \
     pympi-ling \
@@ -150,7 +160,15 @@ if [ "$OS_LABEL" = "macos" ]; then
 fi
 
 echo "=== [5/6] Smoke-testing standalone CLI (--help) ==="
-"$SCRIPT_DIR/dist/omni-asr-elan" --help >/dev/null
+set +e
+SMOKE_OUT="$("$SCRIPT_DIR/dist/omni-asr-elan" --help 2>&1)"
+SMOKE_RC=$?
+set -e
+if [ "$SMOKE_RC" -ne 0 ]; then
+    echo "ERROR: Smoke test exited with code $SMOKE_RC:"
+    echo "$SMOKE_OUT"
+    exit "$SMOKE_RC"
+fi
 
 echo "=== [6/6] Packaging distributable ELAN extension archive ==="
 rm -rf "$STAGE_DIR"

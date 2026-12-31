@@ -150,20 +150,29 @@ jobs:
           :: Strip MinGW / MSYS2 entries from PATH so CMake selects MSVC (cl.exe)
           powershell -NoProfile -Command "$p = ($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch 'mingw|msys|cygwin' }) -join ';'; [Environment]::SetEnvironmentVariable('PATH', $p, 'Process')"
 
-          :: Initialize MSVC C++ compiler tools (x64 or arm64) if Visual Studio is installed
-          FOR %%E IN (Enterprise Professional Community BuildTools) DO (
+          :: Locate MSVC C++ compiler tools via vswhere (with fallback paths)
+          SET "VCVARS_BAT="
+          SET "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          IF EXIST "%VSWHERE%" (
+            FOR /F "usebackq delims=" %%I IN (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) DO (
+              IF EXIST "%%I\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=%%I\VC\Auxiliary\Build\vcvarsall.bat"
+            )
+          )
+          IF NOT DEFINED VCVARS_BAT (
             FOR %%Y IN (2022 2019) DO (
-              IF EXIST "C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" (
-                IF /I "${{ matrix.arch }}"=="arm64" (
-                  CALL "C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" arm64
-                ) ELSE (
-                  CALL "C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" x64
-                )
-                GOTO :vcvars_done
+              FOR %%E IN (Enterprise Professional Community BuildTools) DO (
+                IF EXIST "C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat"
+                IF EXIST "C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat"
               )
             )
           )
-          :vcvars_done
+          IF DEFINED VCVARS_BAT (
+            IF /I "${{ matrix.arch }}"=="arm64" (
+              CALL "%VCVARS_BAT%" arm64
+            ) ELSE (
+              CALL "%VCVARS_BAT%" x64
+            )
+          )
           CALL build_windows.bat
 
       - uses: actions/upload-artifact@v4

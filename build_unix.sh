@@ -63,9 +63,13 @@ source "$BUILD_VENV/bin/activate"
 python -m pip install --upgrade pip wheel setuptools packaging
 
 # On Linux, fairseq2n==0.6 expects the CUDA 12.8 build of PyTorch 2.8.0.
+LINUX_USED_CU128=0
 if [ "$OS_LABEL" = "linux" ]; then
-    python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128 || \
+    if python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128; then
+        LINUX_USED_CU128=1
+    else
         python -m pip install torch
+    fi
 fi
 
 echo "=== [3/6] Installing omnilingual-asr (with fairseq2n source fallback if needed) ==="
@@ -73,8 +77,11 @@ if ! python -m pip install omnilingual-asr; then
     echo "Prebuilt fairseq2n wheel unavailable for ${OS_LABEL}-${ARCH_LABEL}; building fairseq2n from source..."
     python -m pip install cmake ninja wheel setuptools pybind11
     if [ "$OS_LABEL" = "linux" ]; then
-        python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128 || \
+        if python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128; then
+            LINUX_USED_CU128=1
+        else
             python -m pip install torch
+        fi
     else
         python -m pip install torch
     fi
@@ -144,7 +151,7 @@ if [ -z "${BUNDLE_FFMPEG_PATH:-}" ] && command -v ffmpeg >/dev/null 2>&1; then
     fi
 fi
 
-echo "=== [4/6] Building single-file executable via PyInstaller ==="
+echo "=== [4/6] Building executable via PyInstaller ==="
 rm -rf "$SCRIPT_DIR/build" "$SCRIPT_DIR/dist"
 if [ "$OS_LABEL" = "macos" ]; then
     if [ "$ARCH_LABEL" = "arm64" ]; then
@@ -154,19 +161,51 @@ if [ "$OS_LABEL" = "macos" ]; then
     fi
 fi
 
-pyinstaller --clean --noconfirm "$SCRIPT_DIR/omni-asr-elan.spec"
-chmod +x "$SCRIPT_DIR/dist/omni-asr-elan"
+# CUDA 12.8 bundles routinely exceed PyInstaller's 4 GiB one-file CArchive limit.
+PYINSTALLER_MODE="${PYINSTALLER_MODE:-}"
+if [ -z "$PYINSTALLER_MODE" ]; then
+    if [ "$OS_LABEL" = "linux" ] && [ "$ARCH_LABEL" = "x64" ] && [ "$LINUX_USED_CU128" -eq 1 ]; then
+        PYINSTALLER_MODE="onedir"
+    else
+        PYINSTALLER_MODE="onefile"
+    fi
+fi
+export PYINSTALLER_MODE
+
+EXTRA_PYI_ARGS=()
+if [ -n "${PYINSTALLER_EXCLUDES:-}" ]; then
+    for mod in ${PYINSTALLER_EXCLUDES}; do
+        EXTRA_PYI_ARGS+=(--exclude-module "$mod")
+    done
+fi
+
+pyinstaller --clean --noconfirm "${EXTRA_PYI_ARGS[@]}" "$SCRIPT_DIR/omni-asr-elan.spec"
+
+if [ -d "$SCRIPT_DIR/dist/omni-asr-elan" ]; then
+    BIN_PATH="$SCRIPT_DIR/dist/omni-asr-elan/omni-asr-elan"
+    META_DEST="$SCRIPT_DIR/dist/omni-asr-elan"
+    BUNDLE_IS_DIR=1
+else
+    BIN_PATH="$SCRIPT_DIR/dist/omni-asr-elan"
+    META_DEST="$SCRIPT_DIR/dist"
+    BUNDLE_IS_DIR=0
+fi
+chmod +x "$BIN_PATH"
+
+# Copy ELAN metadata alongside the built executable before smoke-testing
+cp "$SCRIPT_DIR/omni-asr-elan.cmdi" "$META_DEST/"
+cp "$SCRIPT_DIR/omni-asr-elan.html" "$META_DEST/"
 
 if [ "$OS_LABEL" = "macos" ]; then
     SIGN_ID="${MACOS_CODESIGN_IDENTITY:--}"
     echo "Signing macOS ($ARCH_LABEL) binary with identity: $SIGN_ID"
-    codesign --force --deep --sign "$SIGN_ID" "$SCRIPT_DIR/dist/omni-asr-elan"
-    lipo -info "$SCRIPT_DIR/dist/omni-asr-elan" || true
+    codesign --force --deep --sign "$SIGN_ID" "$BIN_PATH"
+    lipo -info "$BIN_PATH" || true
 fi
 
 echo "=== [5/6] Smoke-testing standalone CLI (--help) ==="
 set +e
-SMOKE_OUT="$("$SCRIPT_DIR/dist/omni-asr-elan" --help 2>&1)"
+SMOKE_OUT="$("$BIN_PATH" --help 2>&1)"
 SMOKE_RC=$?
 set -e
 if [ "$SMOKE_RC" -ne 0 ]; then
@@ -179,7 +218,11 @@ echo "=== [6/6] Packaging distributable ELAN extension archive ==="
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
-cp "$SCRIPT_DIR/dist/omni-asr-elan" "$STAGE_DIR/"
+if [ "$BUNDLE_IS_DIR" -eq 1 ]; then
+    cp -R "$SCRIPT_DIR/dist/omni-asr-elan/." "$STAGE_DIR/"
+else
+    cp "$SCRIPT_DIR/dist/omni-asr-elan" "$STAGE_DIR/"
+fi
 cp "$SCRIPT_DIR/omni-asr-elan.cmdi" "$STAGE_DIR/"
 cp "$SCRIPT_DIR/omni-asr-elan.html" "$STAGE_DIR/"
 

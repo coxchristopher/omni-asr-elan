@@ -50,6 +50,39 @@ IF ERRORLEVEL 1 (
     git clone --depth 1 --branch "!FAIRSEQ2_GIT_TAG!" --recurse-submodules https://github.com/facebookresearch/fairseq2.git "%TEMP%\fairseq2_src"
     IF ERRORLEVEL 1 EXIT /B 1
 
+    :: Ensure MSVC cl.exe is available on PATH before configuring CMake
+    where cl.exe >NUL 2>&1
+    IF ERRORLEVEL 1 (
+        SET "VCVARS_BAT="
+        SET "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+        IF EXIST "!VSWHERE!" (
+            FOR /F "usebackq delims=" %%I IN (`"!VSWHERE!" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) DO (
+                IF EXIST "%%I\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=%%I\VC\Auxiliary\Build\vcvarsall.bat"
+            )
+        )
+        IF NOT DEFINED VCVARS_BAT (
+            FOR %%Y IN (2022 2019) DO (
+                FOR %%E IN (Enterprise Professional Community BuildTools) DO (
+                    IF EXIST "C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat"
+                    IF EXIST "C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat"
+                )
+            )
+        )
+        IF DEFINED VCVARS_BAT (
+            IF /I "%WIN_ARCH%"=="arm64" (
+                CALL "!VCVARS_BAT!" arm64
+            ) ELSE (
+                CALL "!VCVARS_BAT!" x64
+            )
+        )
+    )
+
+    where cl.exe >NUL 2>&1
+    IF ERRORLEVEL 1 (
+        echo ERROR: MSVC cl.exe was not found on PATH; cannot compile fairseq2n from source on Windows.
+        EXIT /B 1
+    )
+
     SET "CMAKE_POLICY_VERSION_MINIMUM=3.5"
     SET "NINJA_EXE=%BUILD_VENV%\Scripts\ninja.exe"
     SET "CMAKE_TOOLCHAIN_ARG="

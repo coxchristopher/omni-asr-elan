@@ -35,7 +35,7 @@ echo "=== [1/6] Checking build-host prerequisites ($OS_LABEL / $ARCH_LABEL) ==="
 # On Intel macOS (macos-x64), PyPI dropped official PyTorch x86_64 wheels after
 # torch 2.2.2 and Homebrew dropped Intel bottles in Sept 2026, whereas
 # conda-forge (`osx-64`) provides prebuilt binaries for PyTorch 2.8.0,
-# torchaudio 2.8.0, oneTBB (`tbb-devel`), `libsndfile`, `numba`, and `pyarrow`.
+# torchaudio 2.8.0, oneTBB (`tbb-devel`), `libsndfile`, `numba`, `pyarrow`, and `sentencepiece`.
 USE_CONDA_OSX64=0
 if [ "$OS_LABEL" = "macos" ] && [ "$ARCH_LABEL" = "x64" ]; then
     USE_CONDA_OSX64=1
@@ -92,6 +92,7 @@ if [ "$USE_CONDA_OSX64" -eq 1 ]; then
         "pyarrow>=20.0.0" \
         "numba" \
         "pandas" \
+        "sentencepiece" \
         "cmake" \
         "ninja" \
         "pybind11" \
@@ -216,7 +217,7 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
     rm -rf "$TMP_FS2"
 
     # Install omnilingual-asr and remaining runtime dependencies without overwriting
-    # Conda's prebuilt osx-64 numpy/pyarrow/numba/pandas packages.
+    # Conda's prebuilt osx-64 numpy/pyarrow/numba/pandas/sentencepiece packages.
     python -m pip install "omnilingual-asr==0.2.0" --no-deps
     if [ "$USE_CONDA_OSX64" -eq 1 ]; then
         python -m pip install \
@@ -224,7 +225,6 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
             kenlm \
             soundfile \
             safetensors \
-            sentencepiece \
             einops \
             omegaconf \
             PyYAML \

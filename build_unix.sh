@@ -34,8 +34,8 @@ echo "=== [1/6] Checking build-host prerequisites ($OS_LABEL / $ARCH_LABEL) ==="
 
 # On Intel macOS (macos-x64), PyPI dropped official PyTorch x86_64 wheels after
 # torch 2.2.2 and Homebrew dropped Intel bottles in Sept 2026, whereas
-# conda-forge (`osx-64`) provides prebuilt binaries for modern PyTorch (2.6-2.8),
-# oneTBB (`tbb-devel`), `libsndfile`, `numba`, and `pyarrow`.
+# conda-forge (`osx-64`) provides prebuilt binaries for PyTorch 2.8.0,
+# torchaudio 2.8.0, oneTBB (`tbb-devel`), `libsndfile`, `numba`, and `pyarrow`.
 USE_CONDA_OSX64=0
 if [ "$OS_LABEL" = "macos" ] && [ "$ARCH_LABEL" = "x64" ]; then
     USE_CONDA_OSX64=1
@@ -83,7 +83,8 @@ if [ "$USE_CONDA_OSX64" -eq 1 ]; then
     CONDA_SUBDIR=osx-64 "$MINIFORGE_DIR/bin/conda" create -y -p "$BUILD_VENV" \
         -c conda-forge --override-channels \
         "python=3.11" \
-        "pytorch>=2.6,<2.9" \
+        "pytorch=2.8.0" \
+        "torchaudio=2.8.0" \
         "libsndfile" \
         "tbb>=2021.8" \
         "tbb-devel>=2021.8" \
@@ -98,15 +99,15 @@ if [ "$USE_CONDA_OSX64" -eq 1 ]; then
         "setuptools" \
         "wheel"
 
-    # Try installing matching torchaudio from conda-forge if available
-    CONDA_SUBDIR=osx-64 "$MINIFORGE_DIR/bin/conda" install -y -p "$BUILD_VENV" \
-        -c conda-forge --override-channels "torchaudio" || true
-
     export PATH="$BUILD_VENV/bin:$PATH"
-    export CONDA_PREFIX="$BUILD_VENV"
     export CMAKE_PREFIX_PATH="$BUILD_VENV"
+    # Intentionally keep CONDA_PREFIX unset so fairseq2n's CMakeLists.txt does
+    # not demand the `compilers=1.2.0` conda meta-package and instead compiles
+    # cleanly with Xcode's native AppleClang (`/usr/bin/clang++`).
+    unset CONDA_PREFIX || true
+    unset CONDA_DEFAULT_ENV || true
     echo "Using Conda Python: $(python --version) ($(uname -m))"
-    python -c "import torch; print('Conda osx-64 PyTorch version:', torch.__version__)"
+    python -c "import torch, torchaudio; print('Conda osx-64 PyTorch/torchaudio:', torch.__version__, torchaudio.__version__)"
 else
     "$PYTHON_BIN" -m venv "$BUILD_VENV"
     # shellcheck disable=SC1091
@@ -118,7 +119,7 @@ fi
 # - linux-x64: prebuilt fairseq2n==0.6 requires PyTorch 2.8.0+cu128.
 # - linux-arm64: compile fairseq2n v0.6.0 against PyTorch 2.8.0+cpu.
 # - macos-arm64: prebuilt fairseq2n==0.6 pairs with PyTorch 2.8.0 on PyPI.
-# - macos-x64: modern PyTorch is pre-installed in $BUILD_VENV via conda-forge above.
+# - macos-x64: PyTorch 2.8.0 + torchaudio 2.8.0 are pre-installed in $BUILD_VENV via conda-forge.
 LINUX_USED_CU128=0
 if [ "$OS_LABEL" = "linux" ]; then
     if [ "$ARCH_LABEL" = "x64" ]; then
@@ -136,7 +137,6 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
     echo "Prebuilt fairseq2n wheel unavailable for ${OS_LABEL}-${ARCH_LABEL}; building fairseq2n from source..."
     if [ "$USE_CONDA_OSX64" -eq 0 ]; then
         python -m pip install cmake ninja wheel setuptools pybind11
-        # Install oneTBB headers/libs via pip on x86_64 if not already present on host
         if [ "$ARCH_LABEL" = "x64" ]; then
             python -m pip install tbb tbb-devel || true
         fi
@@ -157,10 +157,18 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
 
     (
         cd "$TMP_FS2/fairseq2/native"
+        unset CONDA_PREFIX || true
+        unset CONDA_DEFAULT_ENV || true
         export CMAKE_POLICY_VERSION_MINIMUM=3.5
-        EXTRA_CMAKE_PREFIX=()
+        EXTRA_CMAKE_ARGS=()
         if [ -n "${CMAKE_PREFIX_PATH:-}" ]; then
-            EXTRA_CMAKE_PREFIX+=("-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
+            EXTRA_CMAKE_ARGS+=("-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
+        fi
+        if [ "$OS_LABEL" = "macos" ]; then
+            EXTRA_CMAKE_ARGS+=(
+                "-DCMAKE_C_COMPILER=/usr/bin/clang"
+                "-DCMAKE_CXX_COMPILER=/usr/bin/clang++"
+            )
         fi
         # Disable FAIRSEQ2N_SUPPORT_IMAGE so audio-only builds don't compile
         # vendored libpng / libjpeg-turbo.
@@ -170,7 +178,7 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
             -DFAIRSEQ2N_SUPPORT_IMAGE=OFF \
             -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON \
             -DPython3_EXECUTABLE="$(command -v python)" \
-            ${EXTRA_CMAKE_PREFIX[@]+"${EXTRA_CMAKE_PREFIX[@]}"}
+            ${EXTRA_CMAKE_ARGS[@]+"${EXTRA_CMAKE_ARGS[@]}"}
         cmake --build build
         cd python
         python -m pip install . --no-build-isolation --no-deps
@@ -200,21 +208,35 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
     python -m pip install "$TMP_FS2/fairseq2" --no-deps
     rm -rf "$TMP_FS2"
 
-    # Install omnilingual-asr and its runtime dependencies without re-triggering fairseq2n resolution
+    # Install omnilingual-asr and remaining runtime dependencies without overwriting
+    # Conda's prebuilt osx-64 numpy/pyarrow/numba/pandas packages.
     python -m pip install "omnilingual-asr==0.2.0" --no-deps
-    python -m pip install \
-        "pyarrow>=20.0.0" \
-        "polars>=1.29.0" \
-        numba \
-        pandas \
-        kenlm \
-        soundfile \
-        safetensors \
-        sentencepiece \
-        einops \
-        omegaconf \
-        PyYAML \
-        retrying
+    if [ "$USE_CONDA_OSX64" -eq 1 ]; then
+        python -m pip install \
+            "polars>=1.29.0" \
+            kenlm \
+            soundfile \
+            safetensors \
+            sentencepiece \
+            einops \
+            omegaconf \
+            PyYAML \
+            retrying
+    else
+        python -m pip install \
+            "pyarrow>=20.0.0" \
+            "polars>=1.29.0" \
+            numba \
+            pandas \
+            kenlm \
+            soundfile \
+            safetensors \
+            sentencepiece \
+            einops \
+            omegaconf \
+            PyYAML \
+            retrying
+    fi
 fi
 
 # Align torchaudio ABI with the installed torch version where PyPI/PyTorch wheels exist
@@ -227,12 +249,10 @@ if [ "$OS_LABEL" = "linux" ]; then
     fi
 elif [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "torchaudio==${TORCH_VER}"
-fi
-
-if [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "numpy>=2.0,<2.3"
 fi
-python -c "import torch, fairseq2, omnilingual_asr; print('Imports OK:', torch.__version__)"
+
+python -c "import torch, torchaudio, fairseq2, omnilingual_asr; print('Imports OK:', torch.__version__, torchaudio.__version__)"
 
 python -m pip install \
     pydub \

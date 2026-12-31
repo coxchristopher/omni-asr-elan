@@ -27,7 +27,7 @@ jobs:
             python_version: "3.11"
             experimental: false
 
-          # macOS Intel (x86_64) - uses isolated conda-forge osx-64 PyTorch + oneTBB
+          # macOS Intel (x86_64) - uses isolated conda-forge osx-64 PyTorch 2.8 + oneTBB
           - target_name: macos-x64
             runner: macos-15-intel
             python_version: "3.11"
@@ -85,7 +85,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 2. Windows Matrix (x64 + ARM64)
-  #    Attempts native Clang + vcpkg (tbb / mman-win32 / dlfcn-win32) build first,
+  #    Attempts native Clang + vcpkg (tbb / mman / dlfcn-win32) build first,
   #    and automatically falls back to a native Windows WSL2 bridge .exe if
   #    upstream fairseq2n hits POSIX-only C++ APIs.
   # ---------------------------------------------------------------------------
@@ -141,12 +141,25 @@ jobs:
 
           if ($env:VCPKG_INSTALLATION_ROOT) {
             $triplet = if ($arch -eq "arm64") { "arm64-windows" } else { "x64-windows" }
-            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libsndfile:$triplet" "libiconv:$triplet" "zlib:$triplet"
-            # Best-effort install of oneTBB and POSIX mmap/dlfcn shims for fairseq2n
-            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "tbb:$triplet" "mman-win32:$triplet" "dlfcn-win32:$triplet"
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libsndfile:$triplet" "libiconv:$triplet"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Core vcpkg install returned $LASTEXITCODE; continuing."
+              $global:LASTEXITCODE = 0
+            }
+
+            # Optional ports for native Windows Clang attempt (port is named `mman`, not `mman-win32`)
+            foreach ($optPort in @("tbb", "mman", "dlfcn-win32")) {
+              & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "${optPort}:$triplet"
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Optional vcpkg port ${optPort}:$triplet unavailable or failed; continuing."
+                $global:LASTEXITCODE = 0
+              }
+            }
+
             echo "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
             echo "VCPKG_TARGET_TRIPLET=$triplet" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
+          $global:LASTEXITCODE = 0
 
       - name: Build standalone .exe and ELAN zip with MSVC + LLVM Clang environment
         shell: cmd

@@ -40,7 +40,7 @@ IF NOT "%USE_CUDA%"=="1" (
     IF ERRORLEVEL 1 EXIT /B 1
 )
 
-echo === [3/6] Installing omnilingual-asr & dependencies ===
+echo === [3/6] Installing omnilingual-asr ===
 python -m pip install omnilingual-asr
 IF ERRORLEVEL 1 (
     echo Prebuilt fairseq2n wheel unavailable on Windows %WIN_ARCH%; attempting source build via CMake/Ninja...
@@ -50,8 +50,16 @@ IF ERRORLEVEL 1 (
     git clone --depth 1 --branch "!FAIRSEQ2_GIT_TAG!" --recurse-submodules https://github.com/facebookresearch/fairseq2.git "%TEMP%\fairseq2_src"
     IF ERRORLEVEL 1 EXIT /B 1
 
+    SET "CMAKE_EXTRA_ARGS="
+    IF DEFINED CMAKE_TOOLCHAIN_FILE (
+        SET "CMAKE_EXTRA_ARGS=!CMAKE_EXTRA_ARGS! -DCMAKE_TOOLCHAIN_FILE=\"%CMAKE_TOOLCHAIN_FILE%\""
+    )
+    IF DEFINED VCPKG_TARGET_TRIPLET (
+        SET "CMAKE_EXTRA_ARGS=!CMAKE_EXTRA_ARGS! -DVCPKG_TARGET_TRIPLET=%VCPKG_TARGET_TRIPLET%"
+    )
+
     PUSHD "%TEMP%\fairseq2_src\native"
-    cmake -GNinja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON -DPython3_EXECUTABLE="%BUILD_VENV%\Scripts\python.exe"
+    cmake -GNinja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON -DPython3_EXECUTABLE="%BUILD_VENV%\Scripts\python.exe" !CMAKE_EXTRA_ARGS!
     cmake --build build
     IF ERRORLEVEL 1 (
         POPD

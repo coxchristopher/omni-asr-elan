@@ -47,9 +47,9 @@ jobs:
             experimental: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: matrix.target_name != 'macos-x64'
         with:
           python-version: ${{ matrix.python_version }}
@@ -78,7 +78,7 @@ jobs:
           chmod +x build_unix.sh
           ./build_unix.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: recognizer-${{ matrix.target_name }}
           path: release/*.zip
@@ -111,9 +111,9 @@ jobs:
             experimental: true
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python_version }}
           architecture: ${{ matrix.arch }}
@@ -125,7 +125,7 @@ jobs:
         run: |
           CALL build_windows.bat
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: recognizer-${{ matrix.target_name }}
           path: release/*.zip
@@ -140,10 +140,10 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Download all built platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v6
         with:
           path: downloaded_artifacts
 
@@ -284,7 +284,7 @@ jobs:
           fi
 
       - name: Upload All Final Release Bundles
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: recognizer-release-bundles
           path: release_out/*.zip

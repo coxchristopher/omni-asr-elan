@@ -62,19 +62,22 @@ source "$BUILD_VENV/bin/activate"
 
 python -m pip install --upgrade pip wheel setuptools packaging
 
-# Install CPU PyTorch on Linux (unless USE_CUDA=1) and matching PyTorch on macOS.
-# Note: fairseq2 0.6.x pairs with torch 2.8.x (on Intel macOS, PyTorch's last
-# official x86_64 macOS wheel on PyPI is torch 2.2.2 unless built/fetched from conda/source).
-if [ "$OS_LABEL" = "linux" ] && [ "${USE_CUDA:-0}" != "1" ]; then
-    python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu || \
-        python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+# On Linux, fairseq2n==0.6 expects the CUDA 12.8 build of PyTorch 2.8.0.
+if [ "$OS_LABEL" = "linux" ]; then
+    python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128 || \
+        python -m pip install torch
 fi
 
 echo "=== [3/6] Installing omnilingual-asr (with fairseq2n source fallback if needed) ==="
 if ! python -m pip install omnilingual-asr; then
     echo "Prebuilt fairseq2n wheel unavailable for ${OS_LABEL}-${ARCH_LABEL}; building fairseq2n from source..."
     python -m pip install cmake ninja wheel setuptools pybind11
-    python -m pip install torch
+    if [ "$OS_LABEL" = "linux" ]; then
+        python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128 || \
+            python -m pip install torch
+    else
+        python -m pip install torch
+    fi
     FS2_TAG="${FAIRSEQ2_GIT_TAG:-v0.6.0}"
     TMP_FS2="$(mktemp -d)"
     git clone --depth 1 --branch "$FS2_TAG" --recurse-submodules \
@@ -85,6 +88,7 @@ if ! python -m pip install omnilingual-asr; then
 
     (
         cd "$TMP_FS2/fairseq2/native"
+        export CMAKE_POLICY_VERSION_MINIMUM=3.5
         cmake -GNinja -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -104,13 +108,14 @@ if ! python -m pip install omnilingual-asr; then
 fi
 
 # Align torchaudio ABI with the installed torch version (e.g., 2.8.0) and
-# verify core imports before running PyInstaller.
+# ensure NumPy 2.x is installed for pyarrow 27+ before running PyInstaller.
 TORCH_VER="$(python -c "import torch; print(torch.__version__.split('+')[0])")"
-if [ "$OS_LABEL" = "linux" ] && [ "${USE_CUDA:-0}" != "1" ]; then
-    python -m pip install --no-deps "torchaudio==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cpu || true
+if [ "$OS_LABEL" = "linux" ]; then
+    python -m pip install --no-deps "torchaudio==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cu128 || true
 else
     python -m pip install --no-deps "torchaudio==${TORCH_VER}" || true
 fi
+python -m pip install --no-deps "numpy>=2.0,<2.3" || true
 python -c "import torch, torchaudio, fairseq2, omnilingual_asr; print('Imports OK:', torch.__version__, torchaudio.__version__)"
 
 python -m pip install \

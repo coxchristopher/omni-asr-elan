@@ -44,8 +44,11 @@ echo "Using Python: $($PYTHON_BIN --version) ($(uname -m))"
 if [ "$OS_LABEL" = "macos" ]; then
     BREW_PREFIX="$(brew --prefix)"
     if [ ! -f "$BREW_PREFIX/lib/libsndfile.dylib" ]; then
-        echo "Installing libsndfile & ffmpeg via Homebrew ($ARCH_LABEL)..."
-        brew install libsndfile ffmpeg cmake ninja
+        echo "Installing libsndfile via Homebrew ($ARCH_LABEL)..."
+        # Avoid upgrading unrelated formulae or compiling ffmpeg/cmake from source
+        # on Intel macOS (imageio-ffmpeg and pip cmake/ninja provide prebuilt binaries).
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+            brew install libsndfile
     fi
 elif [ "$OS_LABEL" = "linux" ]; then
     if ! ldconfig -p 2>/dev/null | grep -q "libsndfile.so"; then
@@ -62,43 +65,53 @@ source "$BUILD_VENV/bin/activate"
 
 python -m pip install --upgrade pip wheel setuptools packaging
 
-# On Linux, fairseq2n==0.6 expects the CUDA 12.8 build of PyTorch 2.8.0.
+# Install the architecture-appropriate PyTorch 2.8.0 wheel BEFORE omnilingual-asr:
+# - linux-x64: prebuilt fairseq2n==0.6 requires PyTorch 2.8.0+cu128.
+# - linux-arm64: no prebuilt fairseq2n==0.6 wheel; compile fairseq2n v0.6.0 against
+#   PyTorch 2.8.0+cpu (PyTorch 2.10+ headers require C++20 and break fairseq2 v0.6 C++17).
+# - macos-arm64: prebuilt fairseq2n==0.6 pairs with PyTorch 2.8.0 on PyPI.
+# - macos-x64: PyTorch's last official Intel macOS PyPI wheel is 2.2.2.
 LINUX_USED_CU128=0
 if [ "$OS_LABEL" = "linux" ]; then
-    if python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128; then
+    if [ "$ARCH_LABEL" = "x64" ]; then
+        python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128
         LINUX_USED_CU128=1
     else
-        python -m pip install torch
+        python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu
     fi
+elif [ "$OS_LABEL" = "macos" ] && [ "$ARCH_LABEL" = "arm64" ]; then
+    python -m pip install "torch==2.8.0"
 fi
 
 echo "=== [3/6] Installing omnilingual-asr (with fairseq2n source fallback if needed) ==="
-if ! python -m pip install omnilingual-asr; then
+if ! python -m pip install "omnilingual-asr==0.2.0"; then
     echo "Prebuilt fairseq2n wheel unavailable for ${OS_LABEL}-${ARCH_LABEL}; building fairseq2n from source..."
     python -m pip install cmake ninja wheel setuptools pybind11
-    if [ "$OS_LABEL" = "linux" ]; then
-        if python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cu128; then
-            LINUX_USED_CU128=1
+
+    if ! python -c "import torch" >/dev/null 2>&1; then
+        if [ "$OS_LABEL" = "linux" ] && [ "$ARCH_LABEL" != "x64" ]; then
+            python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu
         else
-            python -m pip install torch
+            python -m pip install "torch==2.8.0" || python -m pip install torch
         fi
-    else
-        python -m pip install torch
     fi
+
+    python -m pip install "numpy>=2.0,<2.3" || python -m pip install numpy
+
     FS2_TAG="${FAIRSEQ2_GIT_TAG:-v0.6.0}"
     TMP_FS2="$(mktemp -d)"
     git clone --depth 1 --branch "$FS2_TAG" --recurse-submodules \
         https://github.com/facebookresearch/fairseq2.git "$TMP_FS2/fairseq2"
 
-    # Optional: avoid Torch's NumPy warning during CMake configuration
-    python -m pip install "numpy<2.3" || python -m pip install numpy
-
     (
         cd "$TMP_FS2/fairseq2/native"
         export CMAKE_POLICY_VERSION_MINIMUM=3.5
+        # Disable FAIRSEQ2N_SUPPORT_IMAGE so audio-only builds don't compile
+        # vendored libpng / libjpeg-turbo.
         cmake -GNinja -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DFAIRSEQ2N_SUPPORT_IMAGE=OFF \
             -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON \
             -DPython3_EXECUTABLE="$(command -v python)"
         cmake --build build
@@ -106,23 +119,61 @@ if ! python -m pip install omnilingual-asr; then
         python -m pip install . --no-build-isolation --no-deps
     )
 
+    # Install fairseq2's runtime Python dependencies (matching fairseq2 v0.6.0 metadata)
+    python -m pip install \
+        "blobfile~=3.0.0" \
+        "editdistance~=0.8" \
+        "huggingface_hub~=0.32" \
+        "importlib_metadata~=7.0" \
+        "importlib_resources~=6.4" \
+        "mypy-extensions~=1.0" \
+        "packaging~=24.1" \
+        "psutil~=5.9" \
+        "retrying~=1.3.4" \
+        "rich~=13.7" \
+        "ruamel.yaml~=0.18" \
+        "sacrebleu~=2.4" \
+        "safetensors~=0.6" \
+        "tiktoken~=0.7" \
+        "torcheval~=0.0.6" \
+        "tqdm~=4.62" \
+        "typing_extensions~=4.12" \
+        "xxhash~=3.5"
+
     python -m pip install "$TMP_FS2/fairseq2" --no-deps
     rm -rf "$TMP_FS2"
 
-    # Install omnilingual-asr and its pure-Python/standard dependencies
-    python -m pip install omnilingual-asr || python -m pip install omnilingual-asr --no-deps
-    python -m pip install pyarrow soundfile safetensors sentencepiece einops omegaconf PyYAML retrying
+    # Install omnilingual-asr and its runtime dependencies without re-triggering fairseq2n resolution
+    python -m pip install "omnilingual-asr==0.2.0" --no-deps
+    python -m pip install \
+        "pyarrow>=20.0.0" \
+        "polars>=1.29.0" \
+        numba \
+        pandas \
+        kenlm \
+        soundfile \
+        safetensors \
+        sentencepiece \
+        einops \
+        omegaconf \
+        PyYAML \
+        retrying
 fi
 
 # Align torchaudio ABI with the installed torch version (e.g., 2.8.0) and
-# ensure NumPy 2.x is installed for pyarrow 27+ before running PyInstaller.
+# ensure NumPy 2.x is installed for pyarrow 20+ before running PyInstaller.
 TORCH_VER="$(python -c "import torch; print(torch.__version__.split('+')[0])")"
 if [ "$OS_LABEL" = "linux" ]; then
-    python -m pip install --no-deps "torchaudio==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cu128 || true
+    if [ "$LINUX_USED_CU128" -eq 1 ]; then
+        python -m pip install --no-deps "torchaudio==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cu128
+    else
+        python -m pip install --no-deps "torchaudio==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cpu
+    fi
 else
-    python -m pip install --no-deps "torchaudio==${TORCH_VER}" || true
+    python -m pip install --no-deps "torchaudio==${TORCH_VER}"
 fi
-python -m pip install --no-deps "numpy>=2.0,<2.3" || true
+
+python -m pip install --no-deps "numpy>=2.0,<2.3"
 python -c "import torch, torchaudio, fairseq2, omnilingual_asr; print('Imports OK:', torch.__version__, torchaudio.__version__)"
 
 python -m pip install \
@@ -141,12 +192,11 @@ for pkg in ('averaged_perceptron_tagger_eng', 'averaged_perceptron_tagger', 'nam
     nltk.download(pkg, download_dir=str(d), quiet=True)
 "
 
-# imageio-ffmpeg provides a static ffmpeg wheel on most platforms; fall back to
-# the build host's ffmpeg binary if imageio-ffmpeg has no wheel for this arch.
+# imageio-ffmpeg provides a static ffmpeg wheel on macOS (arm64 + x86_64) and Linux (x64 + aarch64);
+# fall back to the build host's ffmpeg binary only if imageio-ffmpeg has no binary for this arch.
 python -m pip install imageio-ffmpeg || true
 if [ -z "${BUNDLE_FFMPEG_PATH:-}" ] && command -v ffmpeg >/dev/null 2>&1; then
-    # Only use host ffmpeg if imageio_ffmpeg isn't importable
-    if ! python -c "import imageio_ffmpeg; imageio_ffmpeg.get_ffmpeg_exe()" >/dev/null 2>&1; then
+    if ! python -c "import imageio_ffmpeg, os, sys; sys.exit(0 if os.path.isfile(imageio_ffmpeg.get_ffmpeg_exe()) else 1)" >/dev/null 2>&1; then
         export BUNDLE_FFMPEG_PATH="$(command -v ffmpeg)"
     fi
 fi
@@ -161,10 +211,11 @@ if [ "$OS_LABEL" = "macos" ]; then
     fi
 fi
 
-# CUDA 12.8 bundles routinely exceed PyInstaller's 4 GiB one-file CArchive limit.
+# CUDA 12.8 bundles exceed PyInstaller's 4 GiB one-file CArchive limit, so
+# omni-asr-elan.spec reads PYINSTALLER_MODE="onedir" to emit a COLLECT directory.
 PYINSTALLER_MODE="${PYINSTALLER_MODE:-}"
 if [ -z "$PYINSTALLER_MODE" ]; then
-    if [ "$OS_LABEL" = "linux" ] && [ "$ARCH_LABEL" = "x64" ] && [ "$LINUX_USED_CU128" -eq 1 ]; then
+    if [ "$OS_LABEL" = "linux" ] && [ "$LINUX_USED_CU128" -eq 1 ]; then
         PYINSTALLER_MODE="onedir"
     else
         PYINSTALLER_MODE="onefile"
@@ -172,14 +223,9 @@ if [ -z "$PYINSTALLER_MODE" ]; then
 fi
 export PYINSTALLER_MODE
 
-EXTRA_PYI_ARGS=()
-if [ -n "${PYINSTALLER_EXCLUDES:-}" ]; then
-    for mod in ${PYINSTALLER_EXCLUDES}; do
-        EXTRA_PYI_ARGS+=(--exclude-module "$mod")
-    done
-fi
-
-pyinstaller --clean --noconfirm "${EXTRA_PYI_ARGS[@]}" "$SCRIPT_DIR/omni-asr-elan.spec"
+# Note: PyInstaller forbids CLI flags like --exclude-module when given a .spec file;
+# omni-asr-elan.spec reads PYINSTALLER_EXCLUDES from the environment instead.
+pyinstaller --clean --noconfirm "$SCRIPT_DIR/omni-asr-elan.spec"
 
 if [ -d "$SCRIPT_DIR/dist/omni-asr-elan" ]; then
     BIN_PATH="$SCRIPT_DIR/dist/omni-asr-elan/omni-asr-elan"
@@ -192,16 +238,21 @@ else
 fi
 chmod +x "$BIN_PATH"
 
-# Copy ELAN metadata alongside the built executable before smoke-testing
-cp "$SCRIPT_DIR/omni-asr-elan.cmdi" "$META_DEST/"
-cp "$SCRIPT_DIR/omni-asr-elan.html" "$META_DEST/"
-
 if [ "$OS_LABEL" = "macos" ]; then
     SIGN_ID="${MACOS_CODESIGN_IDENTITY:--}"
     echo "Signing macOS ($ARCH_LABEL) binary with identity: $SIGN_ID"
-    codesign --force --deep --sign "$SIGN_ID" "$BIN_PATH"
+    if [ "$BUNDLE_IS_DIR" -eq 1 ]; then
+        codesign --force --deep --sign "$SIGN_ID" "$SCRIPT_DIR/dist/omni-asr-elan"
+    else
+        codesign --force --deep --sign "$SIGN_ID" "$BIN_PATH"
+    fi
     lipo -info "$BIN_PATH" || true
 fi
+
+# Copy ELAN metadata alongside the built executable BEFORE smoke-testing
+# (`omni-asr-elan` validates that `omni-asr-elan.cmdi` exists next to the binary).
+cp "$SCRIPT_DIR/omni-asr-elan.cmdi" "$META_DEST/"
+cp "$SCRIPT_DIR/omni-asr-elan.html" "$META_DEST/"
 
 echo "=== [5/6] Smoke-testing standalone CLI (--help) ==="
 set +e
@@ -213,13 +264,14 @@ if [ "$SMOKE_RC" -ne 0 ]; then
     echo "$SMOKE_OUT"
     exit "$SMOKE_RC"
 fi
+echo "Smoke test passed."
 
 echo "=== [6/6] Packaging distributable ELAN extension archive ==="
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
 if [ "$BUNDLE_IS_DIR" -eq 1 ]; then
-    cp -R "$SCRIPT_DIR/dist/omni-asr-elan/." "$STAGE_DIR/"
+    cp -a "$SCRIPT_DIR/dist/omni-asr-elan/." "$STAGE_DIR/"
 else
     cp "$SCRIPT_DIR/dist/omni-asr-elan" "$STAGE_DIR/"
 fi
@@ -249,7 +301,8 @@ mkdir -p "$RELEASE_ROOT"
 (
     cd "$RELEASE_ROOT"
     rm -f "${PACKAGE_NAME}.zip"
-    zip -r "${PACKAGE_NAME}.zip" "$PACKAGE_NAME"
+    # -y preserves internal symlinks (critical for PyInstaller onedir bundles with .so/.dylib symlinks)
+    zip -ry "${PACKAGE_NAME}.zip" "$PACKAGE_NAME"
 )
 
 echo "Build complete: $RELEASE_ROOT/${PACKAGE_NAME}.zip"

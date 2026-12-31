@@ -27,19 +27,19 @@ jobs:
             python_version: "3.11"
             experimental: false
 
-          # macOS Intel (x86_64) - compiles fairseq2n from source if no wheel
+          # macOS Intel (x86_64) - experimental (PyTorch/Homebrew dropped Intel macOS support)
           - target_name: macos-x64
             runner: macos-15-intel
             python_version: "3.11"
             experimental: true
 
-          # Linux Intel/AMD (x86_64) - older glibc baseline for broad distro support
+          # Linux Intel/AMD (x86_64)
           - target_name: linux-x64
             runner: ubuntu-24.04
             python_version: "3.11"
             experimental: false
 
-          # Linux ARM64 (aarch64)
+          # Linux ARM64 (aarch64) - compiles fairseq2n v0.6 against torch 2.8.0+cpu
           - target_name: linux-arm64
             runner: ubuntu-24.04-arm
             python_version: "3.11"
@@ -57,13 +57,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libsndfile1 libsndfile1-dev ffmpeg \
+            libsndfile1 libsndfile1-dev libtbb12 ffmpeg \
             build-essential cmake ninja-build binutils zip
 
-      - name: Install macOS build & runtime libraries
+      - name: Install macOS runtime audio library (libsndfile only)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install libsndfile ffmpeg cmake ninja
+          # Do NOT `brew install ffmpeg cmake` here: Homebrew dropped Intel macOS
+          # bottles in Sept 2026 and will spend 60+ minutes building ffmpeg/python@3.15
+          # from source. `imageio-ffmpeg` and `pip install cmake ninja` provide prebuilt binaries.
+          brew list libsndfile >/dev/null 2>&1 || brew install libsndfile
 
       - name: Build standalone binary and ELAN zip
         env:
@@ -80,8 +87,8 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 2. Windows Matrix (x64 + ARM64)
-  #    Note: `windows-11-arm` is free on public repositories (or GitHub Team/
-  #    Enterprise larger runners for private repositories).
+  #    Note: fairseq2n has no official Windows wheels and uses POSIX C++ APIs,
+  #    so native Windows targets remain experimental.
   # ---------------------------------------------------------------------------
   build-windows:
     name: Build (${{ matrix.target_name }})
@@ -111,10 +118,9 @@ jobs:
           python-version: ${{ matrix.python_version }}
           architecture: ${{ matrix.arch }}
 
-      - name: Install FFmpeg, libsndfile, and libiconv via vcpkg
+      - name: Install FFmpeg, libsndfile, libiconv, and zlib via vcpkg
         shell: pwsh
         run: |
-          # Download static Windows ffmpeg build matching target architecture if needed
           $arch = "${{ matrix.arch }}"
           $ffDir = "$env:RUNNER_TEMP\ffmpeg_bin"
           New-Item -ItemType Directory -Force -Path $ffDir | Out-Null
@@ -134,10 +140,9 @@ jobs:
             Write-Warning "Could not download BtbN FFmpeg ($url); relying on imageio-ffmpeg."
           }
 
-          # Install libsndfile and libiconv via vcpkg in case fairseq2n compiles from source
           if ($env:VCPKG_INSTALLATION_ROOT) {
             $triplet = if ($arch -eq "arm64") { "arm64-windows" } else { "x64-windows" }
-            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libsndfile:$triplet" "libiconv:$triplet"
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libsndfile:$triplet" "libiconv:$triplet" "zlib:$triplet"
             echo "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
             echo "VCPKG_TARGET_TRIPLET=$triplet" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
@@ -159,7 +164,7 @@ jobs:
             )
           )
           IF NOT DEFINED VCVARS_BAT (
-            FOR %%Y IN (2022 2019) DO (
+            FOR %%Y IN (18 2026 2022 2019) DO (
               FOR %%E IN (Enterprise Professional Community BuildTools) DO (
                 IF EXIST "C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat"
                 IF EXIST "C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat" SET "VCVARS_BAT=C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvarsall.bat"
@@ -204,8 +209,14 @@ jobs:
           set -euo pipefail
           mkdir -p universal_out unpack_tmp
 
-          # Extract every zip we received
-          find downloaded_artifacts -name "*.zip" | while read -r z; do
+          shopt -s nullglob
+          zips=(downloaded_artifacts/**/*.zip downloaded_artifacts/*.zip)
+          if [ "${#zips[@]}" -eq 0 ]; then
+            echo "No platform zip artifacts were produced; skipping universal bundle assembly."
+            exit 0
+          fi
+
+          for z in "${zips[@]}"; do
             unzip -q -o "$z" -d unpack_tmp/
           done
 
@@ -215,25 +226,27 @@ jobs:
             mkdir -p "$MAC_UNI"
             cp omni-asr-elan.html "$MAC_UNI/"
 
-            if [ -f "unpack_tmp/omni-asr-elan-macos-arm64/omni-asr-elan" ]; then
-              cp "unpack_tmp/omni-asr-elan-macos-arm64/omni-asr-elan" "$MAC_UNI/omni-asr-elan-arm64"
-              chmod +x "$MAC_UNI/omni-asr-elan-arm64"
+            if [ -d "unpack_tmp/omni-asr-elan-macos-arm64" ]; then
+              mkdir -p "$MAC_UNI/_arm64"
+              cp -a "unpack_tmp/omni-asr-elan-macos-arm64/." "$MAC_UNI/_arm64/"
+              chmod +x "$MAC_UNI/_arm64/omni-asr-elan"
             fi
-            if [ -f "unpack_tmp/omni-asr-elan-macos-x64/omni-asr-elan" ]; then
-              cp "unpack_tmp/omni-asr-elan-macos-x64/omni-asr-elan" "$MAC_UNI/omni-asr-elan-x64"
-              chmod +x "$MAC_UNI/omni-asr-elan-x64"
+            if [ -d "unpack_tmp/omni-asr-elan-macos-x64" ]; then
+              mkdir -p "$MAC_UNI/_x64"
+              cp -a "unpack_tmp/omni-asr-elan-macos-x64/." "$MAC_UNI/_x64/"
+              chmod +x "$MAC_UNI/_x64/omni-asr-elan"
             fi
 
             cat > "$MAC_UNI/omni-asr-elan" <<'EOF'
           #!/bin/bash
           DIR="$(cd "$(dirname "$0")" && pwd)"
           ARCH="$(uname -m)"
-          if [ "$ARCH" = "arm64" ] && [ -x "$DIR/omni-asr-elan-arm64" ]; then
-              exec "$DIR/omni-asr-elan-arm64" "$@"
-          elif [ -x "$DIR/omni-asr-elan-x64" ]; then
-              exec "$DIR/omni-asr-elan-x64" "$@"
-          elif [ -x "$DIR/omni-asr-elan-arm64" ]; then
-              exec "$DIR/omni-asr-elan-arm64" "$@"
+          if [ "$ARCH" = "arm64" ] && [ -x "$DIR/_arm64/omni-asr-elan" ]; then
+              exec "$DIR/_arm64/omni-asr-elan" "$@"
+          elif [ -x "$DIR/_x64/omni-asr-elan" ]; then
+              exec "$DIR/_x64/omni-asr-elan" "$@"
+          elif [ -x "$DIR/_arm64/omni-asr-elan" ]; then
+              exec "$DIR/_arm64/omni-asr-elan" "$@"
           else
               echo "ERROR: No compatible macOS omni-asr-elan binary found for $ARCH."
               exit 1
@@ -243,7 +256,7 @@ jobs:
             chmod +x "$MAC_UNI/omni-asr-elan"
             cp omni-asr-elan.cmdi "$MAC_UNI/"
 
-            (cd universal_out && zip -r omni-asr-elan-macos-universal.zip omni-asr-elan-macos-universal)
+            (cd universal_out && zip -ry omni-asr-elan-macos-universal.zip omni-asr-elan-macos-universal)
           fi
 
           # ---- B. Windows Universal Folder (arm64 + x64 auto-dispatch) ----
@@ -252,11 +265,13 @@ jobs:
             mkdir -p "$WIN_UNI"
             cp omni-asr-elan.html "$WIN_UNI/"
 
-            if [ -f "unpack_tmp/omni-asr-elan-windows-arm64/omni-asr-elan.exe" ]; then
-              cp "unpack_tmp/omni-asr-elan-windows-arm64/omni-asr-elan.exe" "$WIN_UNI/omni-asr-elan-arm64.exe"
+            if [ -d "unpack_tmp/omni-asr-elan-windows-arm64" ]; then
+              mkdir -p "$WIN_UNI/_arm64"
+              cp -a "unpack_tmp/omni-asr-elan-windows-arm64/." "$WIN_UNI/_arm64/"
             fi
-            if [ -f "unpack_tmp/omni-asr-elan-windows-x64/omni-asr-elan.exe" ]; then
-              cp "unpack_tmp/omni-asr-elan-windows-x64/omni-asr-elan.exe" "$WIN_UNI/omni-asr-elan-x64.exe"
+            if [ -d "unpack_tmp/omni-asr-elan-windows-x64" ]; then
+              mkdir -p "$WIN_UNI/_x64"
+              cp -a "unpack_tmp/omni-asr-elan-windows-x64/." "$WIN_UNI/_x64/"
             fi
 
             cat > "$WIN_UNI/omni-asr-elan-dispatch.bat" <<'EOF'
@@ -266,14 +281,14 @@ jobs:
           SET "ARCH=%PROCESSOR_ARCHITECTURE%"
           IF DEFINED PROCESSOR_ARCHITEW6432 SET "ARCH=%PROCESSOR_ARCHITEW6432%"
           IF /I "%ARCH%"=="ARM64" (
-              IF EXIST "%DIR%omni-asr-elan-arm64.exe" (
-                  "%DIR%omni-asr-elan-arm64.exe" %*
+              IF EXIST "%DIR%_arm64\omni-asr-elan.exe" (
+                  "%DIR%_arm64\omni-asr-elan.exe" %*
                   EXIT /B %ERRORLEVEL%
               )
           )
-          IF EXIST "%DIR%omni-asr-elan-x64.exe" (
+          IF EXIST "%DIR%_x64\omni-asr-elan.exe" (
               :: Runs natively on Intel/AMD x64 and transparently via Prism on Windows 11 ARM64
-              "%DIR%omni-asr-elan-x64.exe" %*
+              "%DIR%_x64\omni-asr-elan.exe" %*
               EXIT /B %ERRORLEVEL%
           )
           echo ERROR: No compatible Windows omni-asr-elan executable found!
@@ -281,11 +296,10 @@ jobs:
           EOF
             sed -i 's/^          //' "$WIN_UNI/omni-asr-elan-dispatch.bat"
 
-            # Point runWin in the universal folder's CMDI to the architecture dispatcher
             sed 's|runWin="omni-asr-elan.exe"|runWin="cmd.exe /c omni-asr-elan-dispatch.bat"|g' \
                 omni-asr-elan.cmdi > "$WIN_UNI/omni-asr-elan.cmdi"
 
-            (cd universal_out && zip -r omni-asr-elan-windows-universal.zip omni-asr-elan-windows-universal)
+            (cd universal_out && zip -ry omni-asr-elan-windows-universal.zip omni-asr-elan-windows-universal)
           fi
 
       - name: Upload Universal Bundles
@@ -293,6 +307,7 @@ jobs:
         with:
           name: recognizer-universal-bundles
           path: universal_out/*.zip
+          if-no-files-found: ignore
           retention-days: 5
 
       - name: Attach all archives to GitHub Release (on version tags)

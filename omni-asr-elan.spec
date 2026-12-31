@@ -1,7 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 #
-# PyInstaller spec file to build a single self-contained executable
+# PyInstaller spec file to build a self-contained executable or directory bundle
 # (`omni-asr-elan` on macOS/Linux, `omni-asr-elan.exe` on Windows).
+#
+# Supports environment variable `PYINSTALLER_MODE`:
+#   - "onefile" (default on CPU builds < 4 GiB)
+#   - "onedir"  (required on Linux CUDA builds where NVIDIA libs exceed 4 GiB)
 
 import ctypes.util
 import importlib.metadata
@@ -9,6 +13,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import sys
 
 from PyInstaller.utils.hooks import (
     collect_all,
@@ -22,6 +27,10 @@ block_cipher = None
 IS_WIN = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
+
+PYINSTALLER_MODE = os.environ.get("PYINSTALLER_MODE", "onefile").strip().lower()
+IS_ONEDIR = PYINSTALLER_MODE == "onedir"
+print(f"[spec] Packaging mode: {'onedir' if IS_ONEDIR else 'onefile'}")
 
 datas = []
 binaries = []
@@ -42,6 +51,7 @@ CORE_PACKAGES = [
     "omnilingual_asr",
     "fairseq2",
     "fairseq2n",
+    "torchaudio",
 ]
 
 for pkg in CORE_PACKAGES:
@@ -63,6 +73,13 @@ OPTIONAL_PACKAGES = [
     "einops",
     "omegaconf",
     "yaml",
+    "pyarrow",
+    "kenlm",
+    "wordfreq",
+    "langcodes",
+    "language_data",
+    "tbb",
+    "tcmlib",
 ]
 
 for pkg in OPTIONAL_PACKAGES:
@@ -79,8 +96,28 @@ for pkg in OPTIONAL_PACKAGES:
     except Exception:
         pass
 
-# Collect PyTorch libraries and submodules (excluding heavy unused test/compile
-# toolchains where safe).
+# Explicitly locate libtbb.so.12 / libtbbmalloc.so.2 installed by the `tbb` wheel
+# (pip places them under `<venv>/lib/libtbb.so.12` rather than inside `site-packages/tbb`).
+if IS_LINUX:
+    venv_lib_dirs = [
+        Path(sys.prefix) / "lib",
+        Path(sys.exec_prefix) / "lib",
+        Path("/usr/lib/x86_64-linux-gnu"),
+        Path("/usr/lib/aarch64-linux-gnu"),
+    ]
+    bundled_tbb_names = set()
+    for lib_dir in venv_lib_dirs:
+        if lib_dir.is_dir():
+            for pattern in ("libtbb.so*", "libtbbmalloc.so*", "libhwloc.so*"):
+                for cand in lib_dir.glob(pattern):
+                    if cand.name not in bundled_tbb_names and cand.exists():
+                        real_cand = os.path.realpath(str(cand))
+                        if os.path.isfile(real_cand):
+                            binaries.append((real_cand, "."))
+                            bundled_tbb_names.add(cand.name)
+                            print(f"[spec] Bundling TBB library: {real_cand}")
+
+# Collect PyTorch libraries and submodules (excluding heavy unused test suites).
 torch_datas, torch_bins, torch_hidden = collect_all(
     "torch",
     exclude_datas=["**/test/**", "**/tests/**"],
@@ -89,6 +126,18 @@ datas += torch_datas
 binaries += torch_bins
 hiddenimports += torch_hidden
 
+# Filter out deprecated/non-existent torch.distributed._shard* hidden imports
+# that PyInstaller's older hook scanner flags as ERRORs on PyTorch 2.8+.
+BAD_HIDDEN_PREFIXES = (
+    "torch.distributed._shard.checkpoint.",
+    "torch.distributed._sharded_tensor.",
+    "torch.distributed._sharding_spec.",
+    "torch.testing.",
+)
+hiddenimports = [
+    h for h in hiddenimports if not h.startswith(BAD_HIDDEN_PREFIXES)
+]
+
 # Copy distribution metadata so fairseq2's `importlib.metadata.entry_points()`
 # plugin loader discovers `omnilingual-asr` and all its dependencies.
 METADATA_DISTS = [
@@ -96,15 +145,21 @@ METADATA_DISTS = [
     "fairseq2",
     "fairseq2n",
     "torch",
+    "torchaudio",
     "safetensors",
     "soundfile",
     "pydub",
     "pympi-ling",
     "numpy",
+    "pyarrow",
     "packaging",
     "PyYAML",
+    "ruamel.yaml",
     "omegaconf",
     "sentencepiece",
+    "wordfreq",
+    "langcodes",
+    "nltk",
 ]
 
 installed_dists = {
@@ -145,8 +200,6 @@ if not ffmpeg_src or not os.path.isfile(ffmpeg_src):
     )
 
 ffmpeg_dest_name = "ffmpeg.exe" if IS_WIN else "ffmpeg"
-# Copy to build staging dir under standard name `ffmpeg` / `ffmpeg.exe` so it
-# lands cleanly in sys._MEIPASS with the expected filename.
 staging_dir = Path("build") / "_staged_bins"
 staging_dir.mkdir(parents=True, exist_ok=True)
 staged_ffmpeg = staging_dir / ffmpeg_dest_name
@@ -159,7 +212,7 @@ print(f"[spec] Bundling ffmpeg from: {ffmpeg_src}")
 
 # ---------------------------------------------------------------------------
 # 3. Explicitly bundle `libsndfile` on macOS / Linux if present on the build
-#    machine (Windows wheels include it via _soundfile_data / fairseq2n).
+#    machine (Windows wheels include it via _soundfile_data / vcpkg).
 # ---------------------------------------------------------------------------
 if IS_MAC or IS_LINUX:
     snd_candidates = []
@@ -194,7 +247,7 @@ if IS_MAC or IS_LINUX:
         print(f"[spec] Bundling libsndfile from: {real_snd}")
 
 # ---------------------------------------------------------------------------
-# 4. Build single-file console executable (--onefile).
+# 4. Build console executable (--onefile or --onedir).
 #    NOTE: console=True is REQUIRED on Windows so stdin/stdout pipes work
 #    when ELAN spawns the recognizer and when users run `--help` in a shell.
 # ---------------------------------------------------------------------------
@@ -207,6 +260,11 @@ excludes = [
     "pytest",
     "tensorboard",
 ]
+
+extra_env_excludes = os.environ.get("PYINSTALLER_EXCLUDES", "").split()
+for mod in extra_env_excludes:
+    if mod and mod not in excludes:
+        excludes.append(mod)
 
 staged_nltk = Path("build") / "nltk_data"
 if staged_nltk.is_dir():
@@ -233,25 +291,55 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe_name = os.environ.get("PYINSTALLER_EXE_NAME", "omni-asr-elan").strip() or "omni-asr-elan"
 target_arch = os.environ.get("PYINSTALLER_TARGET_ARCH", "").strip() or None
+codesign_id = os.environ.get("MACOS_CODESIGN_IDENTITY", None) or None
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
-    [],
-    name=exe_name,
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=target_arch,
-    codesign_identity=os.environ.get("MACOS_CODESIGN_IDENTITY", None) or None,
-    entitlements_file=None,
-)
+if IS_ONEDIR:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name=exe_name,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=True,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=target_arch,
+        codesign_identity=codesign_id,
+        entitlements_file=None,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.zipfiles,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name=exe_name,
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.zipfiles,
+        a.datas,
+        [],
+        name=exe_name,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=True,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=target_arch,
+        codesign_identity=codesign_id,
+        entitlements_file=None,
+    )

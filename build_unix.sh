@@ -101,9 +101,8 @@ if [ "$USE_CONDA_OSX64" -eq 1 ]; then
 
     export PATH="$BUILD_VENV/bin:$PATH"
     export CMAKE_PREFIX_PATH="$BUILD_VENV"
-    # Intentionally keep CONDA_PREFIX unset so fairseq2n's CMakeLists.txt does
-    # not demand the `compilers=1.2.0` conda meta-package and instead compiles
-    # cleanly with Xcode's native AppleClang (`/usr/bin/clang++`).
+    # Keep CONDA_PREFIX unset so fairseq2n's CMakeLists.txt compiles directly
+    # with Xcode's native AppleClang (`/usr/bin/clang++`).
     unset CONDA_PREFIX || true
     unset CONDA_DEFAULT_ENV || true
     echo "Using Conda Python: $(python --version) ($(uname -m))"
@@ -160,6 +159,8 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
         unset CONDA_PREFIX || true
         unset CONDA_DEFAULT_ENV || true
         export CMAKE_POLICY_VERSION_MINIMUM=3.5
+        VENDORED_ZIP_INC="$TMP_FS2/fairseq2/native/third-party/zip/src"
+
         EXTRA_CMAKE_ARGS=()
         if [ -n "${CMAKE_PREFIX_PATH:-}" ]; then
             EXTRA_CMAKE_ARGS+=("-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
@@ -170,11 +171,13 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
                 "-DCMAKE_CXX_COMPILER=/usr/bin/clang++"
             )
         fi
-        # Disable FAIRSEQ2N_SUPPORT_IMAGE so audio-only builds don't compile
-        # vendored libpng / libjpeg-turbo.
+        # Prepend -I<third-party/zip/src> so Homebrew's /usr/local/include/zip.h (libzip)
+        # on macOS Intel runners cannot shadow fairseq2n's vendored kuba--/zip header!
         cmake -GNinja -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_C_FLAGS="-I${VENDORED_ZIP_INC}" \
+            -DCMAKE_CXX_FLAGS="-I${VENDORED_ZIP_INC}" \
             -DFAIRSEQ2N_SUPPORT_IMAGE=OFF \
             -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON \
             -DPython3_EXECUTABLE="$(command -v python)" \
@@ -249,6 +252,11 @@ if [ "$OS_LABEL" = "linux" ]; then
     fi
 elif [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "torchaudio==${TORCH_VER}"
+fi
+
+# Always ensure NumPy >=2.0,<2.3 on non-Conda builds (including linux-x64!) so
+# pyarrow 20+ does not fail with `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4`.
+if [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "numpy>=2.0,<2.3"
 fi
 

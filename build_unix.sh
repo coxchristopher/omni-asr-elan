@@ -301,16 +301,10 @@ if [ "$OS_LABEL" = "macos" ]; then
     fi
 fi
 
-# CUDA 12.8 bundles exceed PyInstaller's 4 GiB one-file CArchive limit, so
-# omni-asr-elan.spec reads PYINSTALLER_MODE="onedir" to emit a COLLECT directory.
-PYINSTALLER_MODE="${PYINSTALLER_MODE:-}"
-if [ -z "$PYINSTALLER_MODE" ]; then
-    if [ "$OS_LABEL" = "linux" ] && [ "$LINUX_USED_CU128" -eq 1 ]; then
-        PYINSTALLER_MODE="onedir"
-    else
-        PYINSTALLER_MODE="onefile"
-    fi
-fi
+# Default to `onedir` for all macOS and Linux targets: avoids per-launch
+# decompression and repeated macOS Gatekeeper/XProtect scans on temp directories,
+# and avoids PyInstaller's 4 GiB one-file CArchive limit on Linux CUDA builds.
+PYINSTALLER_MODE="${PYINSTALLER_MODE:-onedir}"
 export PYINSTALLER_MODE
 
 pyinstaller --clean --noconfirm "$SCRIPT_DIR/omni-asr-elan.spec"
@@ -329,11 +323,7 @@ chmod +x "$BIN_PATH"
 if [ "$OS_LABEL" = "macos" ]; then
     SIGN_ID="${MACOS_CODESIGN_IDENTITY:--}"
     echo "Signing macOS ($ARCH_LABEL) binary with identity: $SIGN_ID"
-    if [ "$BUNDLE_IS_DIR" -eq 1 ]; then
-        codesign --force --deep --sign "$SIGN_ID" "$SCRIPT_DIR/dist/omni-asr-elan"
-    else
-        codesign --force --deep --sign "$SIGN_ID" "$BIN_PATH"
-    fi
+    codesign --force --sign "$SIGN_ID" "$BIN_PATH"
     lipo -info "$BIN_PATH" || true
 fi
 

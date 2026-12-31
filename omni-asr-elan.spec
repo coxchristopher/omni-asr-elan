@@ -61,7 +61,7 @@ for pkg in CORE_PACKAGES:
         binaries += pkg_bins
         hiddenimports += pkg_hidden
     except Exception as exc:
-        print(f"[spec] Warning collecting '{pkg}': {exc}")
+        print(f"[spec] Note collecting '{pkg}': {exc}")
 
 # Optional / supporting packages that may hold native libs or data files.
 OPTIONAL_PACKAGES = [
@@ -96,26 +96,49 @@ for pkg in OPTIONAL_PACKAGES:
     except Exception:
         pass
 
-# Explicitly locate libtbb.so.12 / libtbbmalloc.so.2 installed by the `tbb` wheel
-# (pip places them under `<venv>/lib/libtbb.so.12` rather than inside `site-packages/tbb`).
+# Explicitly locate oneTBB shared libraries (libtbb / tbb12.dll) installed by
+# pip (`tbb`), conda-forge, Homebrew, apt, or vcpkg so fairseq2n loads cleanly
+# on target machines without oneTBB installed.
+tbb_search_dirs = [
+    Path(sys.prefix) / "lib",
+    Path(sys.exec_prefix) / "lib",
+    Path(sys.prefix) / "Library" / "bin",
+    Path(sys.prefix) / "bin",
+]
 if IS_LINUX:
-    venv_lib_dirs = [
-        Path(sys.prefix) / "lib",
-        Path(sys.exec_prefix) / "lib",
+    tbb_search_dirs += [
         Path("/usr/lib/x86_64-linux-gnu"),
         Path("/usr/lib/aarch64-linux-gnu"),
     ]
-    bundled_tbb_names = set()
-    for lib_dir in venv_lib_dirs:
-        if lib_dir.is_dir():
-            for pattern in ("libtbb.so*", "libtbbmalloc.so*", "libhwloc.so*"):
-                for cand in lib_dir.glob(pattern):
-                    if cand.name not in bundled_tbb_names and cand.exists():
-                        real_cand = os.path.realpath(str(cand))
-                        if os.path.isfile(real_cand):
-                            binaries.append((real_cand, "."))
-                            bundled_tbb_names.add(cand.name)
-                            print(f"[spec] Bundling TBB library: {real_cand}")
+elif IS_MAC:
+    tbb_search_dirs += [
+        Path("/opt/homebrew/lib"),
+        Path("/usr/local/lib"),
+    ]
+elif IS_WIN:
+    vcpkg_root = os.environ.get("VCPKG_INSTALLATION_ROOT", "")
+    vcpkg_triplet = os.environ.get("VCPKG_TARGET_TRIPLET", "x64-windows")
+    if vcpkg_root:
+        tbb_search_dirs.append(Path(vcpkg_root) / "installed" / vcpkg_triplet / "bin")
+
+if IS_WIN:
+    tbb_patterns = ("tbb*.dll", "sndfile*.dll", "libiconv*.dll", "iconv*.dll", "dl.dll")
+elif IS_MAC:
+    tbb_patterns = ("libtbb*.dylib", "libhwloc*.dylib")
+else:
+    tbb_patterns = ("libtbb.so*", "libtbbmalloc.so*", "libhwloc.so*")
+
+bundled_extra_libs = set()
+for lib_dir in tbb_search_dirs:
+    if lib_dir.is_dir():
+        for pattern in tbb_patterns:
+            for cand in lib_dir.glob(pattern):
+                if cand.name not in bundled_extra_libs and cand.exists():
+                    real_cand = os.path.realpath(str(cand))
+                    if os.path.isfile(real_cand):
+                        binaries.append((real_cand, "."))
+                        bundled_extra_libs.add(cand.name)
+                        print(f"[spec] Bundling native dependency: {real_cand}")
 
 # Collect PyTorch libraries and submodules (excluding heavy unused test suites).
 torch_datas, torch_bins, torch_hidden = collect_all(
@@ -127,7 +150,7 @@ binaries += torch_bins
 hiddenimports += torch_hidden
 
 # Filter out deprecated/non-existent torch.distributed._shard* hidden imports
-# that PyInstaller's older hook scanner flags as ERRORs on PyTorch 2.8+.
+# that PyInstaller's older hook scanner flags as ERRORs on PyTorch 2.6+.
 BAD_HIDDEN_PREFIXES = (
     "torch.distributed._shard.checkpoint.",
     "torch.distributed._sharded_tensor.",
@@ -212,7 +235,7 @@ print(f"[spec] Bundling ffmpeg from: {ffmpeg_src}")
 
 # ---------------------------------------------------------------------------
 # 3. Explicitly bundle `libsndfile` on macOS / Linux if present on the build
-#    machine (Windows wheels include it via _soundfile_data / vcpkg).
+#    machine (Windows bundles it via _soundfile_data / vcpkg search above).
 # ---------------------------------------------------------------------------
 if IS_MAC or IS_LINUX:
     snd_candidates = []
@@ -221,9 +244,10 @@ if IS_MAC or IS_LINUX:
         snd_candidates.append(found_snd)
 
     search_roots = (
-        ["/opt/homebrew/lib", "/usr/local/lib"]
+        [str(Path(sys.prefix) / "lib"), "/opt/homebrew/lib", "/usr/local/lib"]
         if IS_MAC
         else [
+            str(Path(sys.prefix) / "lib"),
             "/usr/lib/x86_64-linux-gnu",
             "/usr/lib/aarch64-linux-gnu",
             "/usr/lib64",

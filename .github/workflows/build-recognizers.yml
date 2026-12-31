@@ -27,7 +27,7 @@ jobs:
             python_version: "3.11"
             experimental: false
 
-          # macOS Intel (x86_64) - experimental (PyTorch/Homebrew dropped Intel macOS support)
+          # macOS Intel (x86_64) - uses isolated conda-forge osx-64 PyTorch + oneTBB
           - target_name: macos-x64
             runner: macos-15-intel
             python_version: "3.11"
@@ -43,12 +43,13 @@ jobs:
           - target_name: linux-arm64
             runner: ubuntu-24.04-arm
             python_version: "3.11"
-            experimental: true
+            experimental: false
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
+        if: matrix.target_name != 'macos-x64'
         with:
           python-version: ${{ matrix.python_version }}
 
@@ -60,16 +61,13 @@ jobs:
             libsndfile1 libsndfile1-dev libtbb12 ffmpeg \
             build-essential cmake ninja-build binutils zip
 
-      - name: Install macOS runtime audio library (libsndfile only)
-        if: runner.os == 'macOS'
+      - name: Install macOS runtime audio library (macos-arm64 only)
+        if: matrix.target_name == 'macos-arm64'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          # Do NOT `brew install ffmpeg cmake` here: Homebrew dropped Intel macOS
-          # bottles in Sept 2026 and will spend 60+ minutes building ffmpeg/python@3.15
-          # from source. `imageio-ffmpeg` and `pip install cmake ninja` provide prebuilt binaries.
           brew list libsndfile >/dev/null 2>&1 || brew install libsndfile
 
       - name: Build standalone binary and ELAN zip
@@ -87,8 +85,9 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 2. Windows Matrix (x64 + ARM64)
-  #    Note: fairseq2n has no official Windows wheels and uses POSIX C++ APIs,
-  #    so native Windows targets remain experimental.
+  #    Attempts native Clang + vcpkg (tbb / mman-win32 / dlfcn-win32) build first,
+  #    and automatically falls back to a native Windows WSL2 bridge .exe if
+  #    upstream fairseq2n hits POSIX-only C++ APIs.
   # ---------------------------------------------------------------------------
   build-windows:
     name: Build (${{ matrix.target_name }})
@@ -118,7 +117,7 @@ jobs:
           python-version: ${{ matrix.python_version }}
           architecture: ${{ matrix.arch }}
 
-      - name: Install FFmpeg, libsndfile, libiconv, and zlib via vcpkg
+      - name: Install FFmpeg and POSIX/TBB C++ libraries via vcpkg
         shell: pwsh
         run: |
           $arch = "${{ matrix.arch }}"
@@ -143,19 +142,22 @@ jobs:
           if ($env:VCPKG_INSTALLATION_ROOT) {
             $triplet = if ($arch -eq "arm64") { "arm64-windows" } else { "x64-windows" }
             & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libsndfile:$triplet" "libiconv:$triplet" "zlib:$triplet"
+            # Best-effort install of oneTBB and POSIX mmap/dlfcn shims for fairseq2n
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "tbb:$triplet" "mman-win32:$triplet" "dlfcn-win32:$triplet"
             echo "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
             echo "VCPKG_TARGET_TRIPLET=$triplet" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
 
-      - name: Build standalone .exe and ELAN zip with MSVC environment
+      - name: Build standalone .exe and ELAN zip with MSVC + LLVM Clang environment
         shell: cmd
         env:
           TARGET_WIN_ARCH: ${{ matrix.arch }}
+          ENABLE_WSL_BRIDGE_FALLBACK: "1"
         run: |
-          :: Strip MinGW / MSYS2 entries from PATH so CMake selects MSVC (cl.exe)
+          :: Strip MinGW / MSYS2 entries from PATH so Clang targets the MSVC ABI cleanly
           powershell -NoProfile -Command "$p = ($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch 'mingw|msys|cygwin' }) -join ';'; [Environment]::SetEnvironmentVariable('PATH', $p, 'Process')"
 
-          :: Locate MSVC C++ compiler tools via vswhere (with fallback paths)
+          :: Initialize MSVC SDK headers/libs via vswhere
           SET "VCVARS_BAT="
           SET "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
           IF EXIST "%VSWHERE%" (
@@ -178,6 +180,7 @@ jobs:
               CALL "%VCVARS_BAT%" x64
             )
           )
+          IF EXIST "C:\Program Files\LLVM\bin" SET "PATH=C:\Program Files\LLVM\bin;%PATH%"
           CALL build_windows.bat
 
       - uses: actions/upload-artifact@v4
@@ -187,9 +190,7 @@ jobs:
           retention-days: 5
 
   # ---------------------------------------------------------------------------
-  # 3. Assemble "Universal" Multi-Arch ELAN Extension Folders (macOS & Windows)
-  #    Combines x64 + arm64 binaries behind a tiny CPU-detecting dispatcher so
-  #    non-technical users don't have to know whether their Mac/PC is Intel or ARM.
+  # 3. Assemble Complete & Universal Multi-Arch ELAN Extension Folders
   # ---------------------------------------------------------------------------
   package-universal-bundles:
     name: Assemble Universal Multi-Arch Bundles
@@ -204,7 +205,7 @@ jobs:
         with:
           path: downloaded_artifacts
 
-      - name: Build Universal macOS & Universal Windows ELAN zips
+      - name: Hydrate Windows WSL2 bridges (if used) & build Universal macOS/Windows zips
         run: |
           set -euo pipefail
           mkdir -p universal_out unpack_tmp
@@ -219,6 +220,24 @@ jobs:
           for z in "${zips[@]}"; do
             unzip -q -o "$z" -d unpack_tmp/
           done
+
+          # If Windows x64 or arm64 used the WSL2 bridge fallback, embed the corresponding
+          # standalone Linux recognizer inside `_linux_recognizer/` and emit a ready-to-use zip!
+          if [ -f "unpack_tmp/omni-asr-elan-windows-x64/.windows_wsl_bridge" ] && [ -d "unpack_tmp/omni-asr-elan-linux-x64" ]; then
+            echo "Embedding standalone linux-x64 recognizer into Windows x64 WSL2 bundle..."
+            mkdir -p "unpack_tmp/omni-asr-elan-windows-x64/_linux_recognizer"
+            cp -a "unpack_tmp/omni-asr-elan-linux-x64/." "unpack_tmp/omni-asr-elan-windows-x64/_linux_recognizer/"
+            rm -f "unpack_tmp/omni-asr-elan-windows-x64/.windows_wsl_bridge"
+            (cd unpack_tmp && zip -ry "../universal_out/omni-asr-elan-windows-x64.zip" omni-asr-elan-windows-x64)
+          fi
+
+          if [ -f "unpack_tmp/omni-asr-elan-windows-arm64/.windows_wsl_bridge" ] && [ -d "unpack_tmp/omni-asr-elan-linux-arm64" ]; then
+            echo "Embedding standalone linux-arm64 recognizer into Windows arm64 WSL2 bundle..."
+            mkdir -p "unpack_tmp/omni-asr-elan-windows-arm64/_linux_recognizer"
+            cp -a "unpack_tmp/omni-asr-elan-linux-arm64/." "unpack_tmp/omni-asr-elan-windows-arm64/_linux_recognizer/"
+            rm -f "unpack_tmp/omni-asr-elan-windows-arm64/.windows_wsl_bridge"
+            (cd unpack_tmp && zip -ry "../universal_out/omni-asr-elan-windows-arm64.zip" omni-asr-elan-windows-arm64)
+          fi
 
           # ---- A. macOS Universal Folder (arm64 + x64 auto-dispatch) ----
           if [ -d "unpack_tmp/omni-asr-elan-macos-arm64" ] || [ -d "unpack_tmp/omni-asr-elan-macos-x64" ]; then
@@ -287,7 +306,6 @@ jobs:
               )
           )
           IF EXIST "%DIR%_x64\omni-asr-elan.exe" (
-              :: Runs natively on Intel/AMD x64 and transparently via Prism on Windows 11 ARM64
               "%DIR%_x64\omni-asr-elan.exe" %*
               EXIT /B %ERRORLEVEL%
           )
@@ -302,7 +320,7 @@ jobs:
             (cd universal_out && zip -ry omni-asr-elan-windows-universal.zip omni-asr-elan-windows-universal)
           fi
 
-      - name: Upload Universal Bundles
+      - name: Upload Universal & Hydrated Windows Bundles
         uses: actions/upload-artifact@v4
         with:
           name: recognizer-universal-bundles

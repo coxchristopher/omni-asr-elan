@@ -31,46 +31,94 @@ RELEASE_ROOT="$SCRIPT_DIR/release"
 STAGE_DIR="$RELEASE_ROOT/$PACKAGE_NAME"
 
 echo "=== [1/6] Checking build-host prerequisites ($OS_LABEL / $ARCH_LABEL) ==="
-if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-    for cand in python3.12 python3.11 python3.10 python3; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            PYTHON_BIN="$cand"
-            break
+
+# On Intel macOS (macos-x64), PyPI dropped official PyTorch x86_64 wheels after
+# torch 2.2.2 and Homebrew dropped Intel bottles in Sept 2026, whereas
+# conda-forge (`osx-64`) provides prebuilt binaries for modern PyTorch (2.6-2.8),
+# oneTBB (`tbb-devel`), `libsndfile`, `numba`, and `pyarrow`.
+USE_CONDA_OSX64=0
+if [ "$OS_LABEL" = "macos" ] && [ "$ARCH_LABEL" = "x64" ]; then
+    USE_CONDA_OSX64=1
+fi
+
+if [ "$USE_CONDA_OSX64" -eq 0 ]; then
+    if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+        for cand in python3.12 python3.11 python3.10 python3; do
+            if command -v "$cand" >/dev/null 2>&1; then
+                PYTHON_BIN="$cand"
+                break
+            fi
+        done
+    fi
+    echo "Using Python: $($PYTHON_BIN --version) ($(uname -m))"
+
+    if [ "$OS_LABEL" = "macos" ]; then
+        BREW_PREFIX="$(brew --prefix)"
+        if [ ! -f "$BREW_PREFIX/lib/libsndfile.dylib" ]; then
+            echo "Installing libsndfile via Homebrew ($ARCH_LABEL)..."
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+                brew install libsndfile
         fi
-    done
-fi
-echo "Using Python: $($PYTHON_BIN --version) ($(uname -m))"
-
-if [ "$OS_LABEL" = "macos" ]; then
-    BREW_PREFIX="$(brew --prefix)"
-    if [ ! -f "$BREW_PREFIX/lib/libsndfile.dylib" ]; then
-        echo "Installing libsndfile via Homebrew ($ARCH_LABEL)..."
-        # Avoid upgrading unrelated formulae or compiling ffmpeg/cmake from source
-        # on Intel macOS (imageio-ffmpeg and pip cmake/ninja provide prebuilt binaries).
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-            brew install libsndfile
-    fi
-elif [ "$OS_LABEL" = "linux" ]; then
-    if ! ldconfig -p 2>/dev/null | grep -q "libsndfile.so"; then
-        echo "ERROR: libsndfile is missing on build host. Install libsndfile1-dev, ffmpeg, cmake, ninja-build."
-        exit 1
+    elif [ "$OS_LABEL" = "linux" ]; then
+        if ! ldconfig -p 2>/dev/null | grep -q "libsndfile.so"; then
+            echo "ERROR: libsndfile is missing on build host. Install libsndfile1-dev, ffmpeg, cmake, ninja-build."
+            exit 1
+        fi
     fi
 fi
 
-echo "=== [2/6] Creating isolated build virtual environment ==="
+echo "=== [2/6] Creating isolated build environment ==="
 rm -rf "$BUILD_VENV"
-"$PYTHON_BIN" -m venv "$BUILD_VENV"
-# shellcheck disable=SC1091
-source "$BUILD_VENV/bin/activate"
 
-python -m pip install --upgrade pip wheel setuptools packaging
+if [ "$USE_CONDA_OSX64" -eq 1 ]; then
+    echo "Bootstrapping isolated conda-forge osx-64 environment for Intel macOS..."
+    MINIFORGE_DIR="$SCRIPT_DIR/build/_miniforge_osx64"
+    rm -rf "$MINIFORGE_DIR"
+    mkdir -p "$SCRIPT_DIR/build"
+    curl -fsSL https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-MacOSX-x86_64.sh \
+        -o "$SCRIPT_DIR/build/miniforge.sh"
+    bash "$SCRIPT_DIR/build/miniforge.sh" -b -p "$MINIFORGE_DIR"
+    rm -f "$SCRIPT_DIR/build/miniforge.sh"
+
+    CONDA_SUBDIR=osx-64 "$MINIFORGE_DIR/bin/conda" create -y -p "$BUILD_VENV" \
+        -c conda-forge --override-channels \
+        "python=3.11" \
+        "pytorch>=2.6,<2.9" \
+        "libsndfile" \
+        "tbb>=2021.8" \
+        "tbb-devel>=2021.8" \
+        "numpy>=2.0,<2.3" \
+        "pyarrow>=20.0.0" \
+        "numba" \
+        "pandas" \
+        "cmake" \
+        "ninja" \
+        "pybind11" \
+        "pip" \
+        "setuptools" \
+        "wheel"
+
+    # Try installing matching torchaudio from conda-forge if available
+    CONDA_SUBDIR=osx-64 "$MINIFORGE_DIR/bin/conda" install -y -p "$BUILD_VENV" \
+        -c conda-forge --override-channels "torchaudio" || true
+
+    export PATH="$BUILD_VENV/bin:$PATH"
+    export CONDA_PREFIX="$BUILD_VENV"
+    export CMAKE_PREFIX_PATH="$BUILD_VENV"
+    echo "Using Conda Python: $(python --version) ($(uname -m))"
+    python -c "import torch; print('Conda osx-64 PyTorch version:', torch.__version__)"
+else
+    "$PYTHON_BIN" -m venv "$BUILD_VENV"
+    # shellcheck disable=SC1091
+    source "$BUILD_VENV/bin/activate"
+    python -m pip install --upgrade pip wheel setuptools packaging
+fi
 
 # Install the architecture-appropriate PyTorch 2.8.0 wheel BEFORE omnilingual-asr:
 # - linux-x64: prebuilt fairseq2n==0.6 requires PyTorch 2.8.0+cu128.
-# - linux-arm64: no prebuilt fairseq2n==0.6 wheel; compile fairseq2n v0.6.0 against
-#   PyTorch 2.8.0+cpu (PyTorch 2.10+ headers require C++20 and break fairseq2 v0.6 C++17).
+# - linux-arm64: compile fairseq2n v0.6.0 against PyTorch 2.8.0+cpu.
 # - macos-arm64: prebuilt fairseq2n==0.6 pairs with PyTorch 2.8.0 on PyPI.
-# - macos-x64: PyTorch's last official Intel macOS PyPI wheel is 2.2.2.
+# - macos-x64: modern PyTorch is pre-installed in $BUILD_VENV via conda-forge above.
 LINUX_USED_CU128=0
 if [ "$OS_LABEL" = "linux" ]; then
     if [ "$ARCH_LABEL" = "x64" ]; then
@@ -84,19 +132,23 @@ elif [ "$OS_LABEL" = "macos" ] && [ "$ARCH_LABEL" = "arm64" ]; then
 fi
 
 echo "=== [3/6] Installing omnilingual-asr (with fairseq2n source fallback if needed) ==="
-if ! python -m pip install "omnilingual-asr==0.2.0"; then
+if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2.0"; then
     echo "Prebuilt fairseq2n wheel unavailable for ${OS_LABEL}-${ARCH_LABEL}; building fairseq2n from source..."
-    python -m pip install cmake ninja wheel setuptools pybind11
-
-    if ! python -c "import torch" >/dev/null 2>&1; then
-        if [ "$OS_LABEL" = "linux" ] && [ "$ARCH_LABEL" != "x64" ]; then
-            python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu
-        else
-            python -m pip install "torch==2.8.0" || python -m pip install torch
+    if [ "$USE_CONDA_OSX64" -eq 0 ]; then
+        python -m pip install cmake ninja wheel setuptools pybind11
+        # Install oneTBB headers/libs via pip on x86_64 if not already present on host
+        if [ "$ARCH_LABEL" = "x64" ]; then
+            python -m pip install tbb tbb-devel || true
         fi
+        if ! python -c "import torch" >/dev/null 2>&1; then
+            if [ "$OS_LABEL" = "linux" ] && [ "$ARCH_LABEL" != "x64" ]; then
+                python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu
+            else
+                python -m pip install "torch==2.8.0" || python -m pip install torch
+            fi
+        fi
+        python -m pip install "numpy>=2.0,<2.3" || python -m pip install numpy
     fi
-
-    python -m pip install "numpy>=2.0,<2.3" || python -m pip install numpy
 
     FS2_TAG="${FAIRSEQ2_GIT_TAG:-v0.6.0}"
     TMP_FS2="$(mktemp -d)"
@@ -106,6 +158,10 @@ if ! python -m pip install "omnilingual-asr==0.2.0"; then
     (
         cd "$TMP_FS2/fairseq2/native"
         export CMAKE_POLICY_VERSION_MINIMUM=3.5
+        EXTRA_CMAKE_PREFIX=()
+        if [ -n "${CMAKE_PREFIX_PATH:-}" ]; then
+            EXTRA_CMAKE_PREFIX+=("-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
+        fi
         # Disable FAIRSEQ2N_SUPPORT_IMAGE so audio-only builds don't compile
         # vendored libpng / libjpeg-turbo.
         cmake -GNinja -B build \
@@ -113,7 +169,8 @@ if ! python -m pip install "omnilingual-asr==0.2.0"; then
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DFAIRSEQ2N_SUPPORT_IMAGE=OFF \
             -DFAIRSEQ2N_BUILD_PYTHON_BINDINGS=ON \
-            -DPython3_EXECUTABLE="$(command -v python)"
+            -DPython3_EXECUTABLE="$(command -v python)" \
+            ${EXTRA_CMAKE_PREFIX[@]+"${EXTRA_CMAKE_PREFIX[@]}"}
         cmake --build build
         cd python
         python -m pip install . --no-build-isolation --no-deps
@@ -160,8 +217,7 @@ if ! python -m pip install "omnilingual-asr==0.2.0"; then
         retrying
 fi
 
-# Align torchaudio ABI with the installed torch version (e.g., 2.8.0) and
-# ensure NumPy 2.x is installed for pyarrow 20+ before running PyInstaller.
+# Align torchaudio ABI with the installed torch version where PyPI/PyTorch wheels exist
 TORCH_VER="$(python -c "import torch; print(torch.__version__.split('+')[0])")"
 if [ "$OS_LABEL" = "linux" ]; then
     if [ "$LINUX_USED_CU128" -eq 1 ]; then
@@ -169,12 +225,14 @@ if [ "$OS_LABEL" = "linux" ]; then
     else
         python -m pip install --no-deps "torchaudio==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cpu
     fi
-else
+elif [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "torchaudio==${TORCH_VER}"
 fi
 
-python -m pip install --no-deps "numpy>=2.0,<2.3"
-python -c "import torch, torchaudio, fairseq2, omnilingual_asr; print('Imports OK:', torch.__version__, torchaudio.__version__)"
+if [ "$USE_CONDA_OSX64" -eq 0 ]; then
+    python -m pip install --no-deps "numpy>=2.0,<2.3"
+fi
+python -c "import torch, fairseq2, omnilingual_asr; print('Imports OK:', torch.__version__)"
 
 python -m pip install \
     pydub \
@@ -202,7 +260,7 @@ if [ -z "${BUNDLE_FFMPEG_PATH:-}" ] && command -v ffmpeg >/dev/null 2>&1; then
 fi
 
 echo "=== [4/6] Building executable via PyInstaller ==="
-rm -rf "$SCRIPT_DIR/build" "$SCRIPT_DIR/dist"
+rm -rf "$SCRIPT_DIR/build/omni-asr-elan" "$SCRIPT_DIR/dist"
 if [ "$OS_LABEL" = "macos" ]; then
     if [ "$ARCH_LABEL" = "arm64" ]; then
         export PYINSTALLER_TARGET_ARCH="arm64"
@@ -223,8 +281,6 @@ if [ -z "$PYINSTALLER_MODE" ]; then
 fi
 export PYINSTALLER_MODE
 
-# Note: PyInstaller forbids CLI flags like --exclude-module when given a .spec file;
-# omni-asr-elan.spec reads PYINSTALLER_EXCLUDES from the environment instead.
 pyinstaller --clean --noconfirm "$SCRIPT_DIR/omni-asr-elan.spec"
 
 if [ -d "$SCRIPT_DIR/dist/omni-asr-elan" ]; then
@@ -250,7 +306,6 @@ if [ "$OS_LABEL" = "macos" ]; then
 fi
 
 # Copy ELAN metadata alongside the built executable BEFORE smoke-testing
-# (`omni-asr-elan` validates that `omni-asr-elan.cmdi` exists next to the binary).
 cp "$SCRIPT_DIR/omni-asr-elan.cmdi" "$META_DEST/"
 cp "$SCRIPT_DIR/omni-asr-elan.html" "$META_DEST/"
 
@@ -301,7 +356,6 @@ mkdir -p "$RELEASE_ROOT"
 (
     cd "$RELEASE_ROOT"
     rm -f "${PACKAGE_NAME}.zip"
-    # -y preserves internal symlinks (critical for PyInstaller onedir bundles with .so/.dylib symlinks)
     zip -ry "${PACKAGE_NAME}.zip" "$PACKAGE_NAME"
 )
 

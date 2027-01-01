@@ -78,7 +78,7 @@ jobs:
           chmod +x build_unix.sh
           ./build_unix.sh
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: recognizer-${{ matrix.target_name }}
           path: release/*.zip
@@ -125,7 +125,7 @@ jobs:
         run: |
           CALL build_windows.bat
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: recognizer-${{ matrix.target_name }}
           path: release/*.zip
@@ -143,7 +143,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Download all built platform artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           path: downloaded_artifacts
 
@@ -161,7 +161,7 @@ jobs:
 
           for z in "${zips[@]}"; do
             base="$(basename "$z")"
-            # Copy standalone Unix zips directly into release_out/
+            # Move standalone Unix zips directly into release_out/
             case "$base" in
               omni-asr-elan-linux-*.zip|omni-asr-elan-macos-*.zip)
                 mv -f "$z" "release_out/$base"
@@ -234,6 +234,36 @@ jobs:
           EOF
             sed -i 's/^          //' "$MAC_UNI/omni-asr-elan"
             chmod +x "$MAC_UNI/omni-asr-elan"
+
+            cat > "$MAC_UNI/unlock-macos.command" <<'EOF'
+          #!/bin/bash
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          echo "Removing macOS download quarantine attribute from: $DIR"
+          xattr -cr "$DIR"
+          echo "Done! You can now close this window and restart ELAN."
+          EOF
+            sed -i 's/^          //' "$MAC_UNI/unlock-macos.command"
+            chmod +x "$MAC_UNI/unlock-macos.command"
+
+            cat > "$MAC_UNI/INSTALL.txt" <<'EOF'
+          Omnilingual-ASR Local Recognizer for ELAN (macOS Universal: Apple Silicon & Intel)
+          ==================================================================================
+
+          No Python, FFmpeg, or developer tools are needed to use this recognizer.
+
+          1. Copy this entire folder ("omni-asr-elan-macos-universal") into ELAN's "extensions" folder:
+             - ~/Library/Preferences/ELAN/extensions/
+               (or ELAN.app -> Show Package Contents -> Contents/app/extensions/)
+
+          2. First launch after downloading via browser:
+             Run the following command once in Terminal (or right-click -> Open "unlock-macos.command"):
+                 xattr -cr ~/Library/Preferences/ELAN/extensions/omni-asr-elan-macos-universal
+
+          3. Restart ELAN, open the "Recognizer" tab, and select:
+             "Omnilingual-ASR speech recognition".
+          EOF
+            sed -i 's/^          //' "$MAC_UNI/INSTALL.txt"
+
             cp omni-asr-elan.cmdi "$MAC_UNI/"
 
             (cd release_out && zip -ry omni-asr-elan-macos-universal.zip omni-asr-elan-macos-universal)
@@ -276,6 +306,23 @@ jobs:
           EOF
             sed -i 's/^          //' "$WIN_UNI/omni-asr-elan-dispatch.bat"
 
+            cat > "$WIN_UNI/INSTALL.txt" <<'EOF'
+          Omnilingual-ASR Local Recognizer for ELAN (Windows Universal: x64 & ARM64 via WSL2)
+          ===================================================================================
+
+          Prerequisite (one-time Windows 10/11 setup):
+            Ensure Windows Subsystem for Linux (WSL2) is installed (`wsl --install` in PowerShell).
+            No Python, FFmpeg, CUDA, or packages need to be installed inside WSL.
+
+          1. Right-click the downloaded .zip file -> Properties -> check "Unblock" -> OK.
+          2. Extract and copy "omni-asr-elan-windows-universal" into ELAN's "extensions" folder
+             (typically C:\Program Files\ELAN_6.x\app\extensions\).
+          3. Restart ELAN, open the "Recognizer" tab, and select:
+             "Omnilingual-ASR speech recognition".
+          EOF
+            sed -i 's/^          //' "$WIN_UNI/INSTALL.txt"
+            sed -i 's/$/\r/' "$WIN_UNI/INSTALL.txt"
+
             sed 's|runWin="omni-asr-elan.exe"|runWin="cmd.exe /c omni-asr-elan-dispatch.bat"|g' \
                 omni-asr-elan.cmdi > "$WIN_UNI/omni-asr-elan.cmdi"
 
@@ -284,7 +331,7 @@ jobs:
           fi
 
       - name: Upload All Final Release Bundles
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: recognizer-release-bundles
           path: release_out/*.zip

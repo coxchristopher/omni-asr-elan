@@ -175,9 +175,6 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
                 "-DCMAKE_CXX_COMPILER=/usr/bin/clang++"
             )
         fi
-        # Prepend -I flags for fairseq2n's vendored protobuf-lite, fmt, and zip headers
-        # so system/Homebrew (/usr/local/include/zip.h) or Conda (.venv/include/google/protobuf)
-        # headers passed via `-isystem` cannot shadow fairseq2n's submodules!
         cmake -GNinja -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -192,7 +189,6 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
         python -m pip install . --no-build-isolation --no-deps
     )
 
-    # Install fairseq2's runtime Python dependencies (matching fairseq2 v0.6.0 metadata)
     python -m pip install \
         "blobfile~=3.0.0" \
         "editdistance~=0.8" \
@@ -216,8 +212,6 @@ if [ "$USE_CONDA_OSX64" -eq 1 ] || ! python -m pip install "omnilingual-asr==0.2
     python -m pip install "$TMP_FS2/fairseq2" --no-deps
     rm -rf "$TMP_FS2"
 
-    # Install omnilingual-asr and remaining runtime dependencies without overwriting
-    # Conda's prebuilt osx-64 numpy/pyarrow/numba/pandas/sentencepiece packages.
     python -m pip install "omnilingual-asr==0.2.0" --no-deps
     if [ "$USE_CONDA_OSX64" -eq 1 ]; then
         python -m pip install \
@@ -258,8 +252,6 @@ elif [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "torchaudio==${TORCH_VER}"
 fi
 
-# Ensure NumPy >=2.0,<2.3 on non-Conda builds (including linux-x64!) so
-# pyarrow 20+ does not fail with `ImportError: pyarrow requires NumPy 2.0 or newer`.
 if [ "$USE_CONDA_OSX64" -eq 0 ]; then
     python -m pip install --no-deps "numpy>=2.0,<2.3"
 fi
@@ -282,8 +274,6 @@ for pkg in ('averaged_perceptron_tagger_eng', 'averaged_perceptron_tagger', 'nam
     nltk.download(pkg, download_dir=str(d), quiet=True)
 "
 
-# imageio-ffmpeg provides a static ffmpeg wheel on macOS (arm64 + x86_64) and Linux (x64 + aarch64);
-# fall back to the build host's ffmpeg binary only if imageio-ffmpeg has no binary for this arch.
 python -m pip install imageio-ffmpeg || true
 if [ -z "${BUNDLE_FFMPEG_PATH:-}" ] && command -v ffmpeg >/dev/null 2>&1; then
     if ! python -c "import imageio_ffmpeg, os, sys; sys.exit(0 if os.path.isfile(imageio_ffmpeg.get_ffmpeg_exe()) else 1)" >/dev/null 2>&1; then
@@ -301,9 +291,6 @@ if [ "$OS_LABEL" = "macos" ]; then
     fi
 fi
 
-# Default to `onedir` for all macOS and Linux targets: avoids per-launch
-# decompression and repeated macOS Gatekeeper/XProtect scans on temp directories,
-# and avoids PyInstaller's 4 GiB one-file CArchive limit on Linux CUDA builds.
 PYINSTALLER_MODE="${PYINSTALLER_MODE:-onedir}"
 export PYINSTALLER_MODE
 
@@ -322,8 +309,23 @@ chmod +x "$BIN_PATH"
 
 if [ "$OS_LABEL" = "macos" ]; then
     SIGN_ID="${MACOS_CODESIGN_IDENTITY:--}"
-    echo "Signing macOS ($ARCH_LABEL) binary with identity: $SIGN_ID"
+    echo "Signing macOS ($ARCH_LABEL) bundle inside-out with identity: $SIGN_ID"
+    if [ "$BUNDLE_IS_DIR" -eq 1 ]; then
+        # 1. Remove any stale/partial _CodeSignature folders copied from Python.framework
+        find "$SCRIPT_DIR/dist/omni-asr-elan" -name "_CodeSignature" -type d -prune -exec rm -rf {} + || true
+        # 2. Sign all standalone Mach-O shared libraries, extensions, and bundled helper binaries (e.g. ffmpeg)
+        find "$SCRIPT_DIR/dist/omni-asr-elan" -type f \( -name "*.dylib" -o -name "*.so" -o -name "ffmpeg" \) -print0 | \
+            xargs -0 -I {} codesign --force --sign "$SIGN_ID" "{}"
+        # 3. Sign reconstructed .framework bundles (PyInstaller 6 POSIX builds leave Python.framework unsigned as a bundle!)
+        find "$SCRIPT_DIR/dist/omni-asr-elan" -name "*.framework" -type d -prune -print0 | \
+            xargs -0 -I {} codesign --force --deep --sign "$SIGN_ID" "{}"
+    fi
+    # 4. Finally sign the top-level main executable and verify framework + executable signatures
     codesign --force --sign "$SIGN_ID" "$BIN_PATH"
+    if [ "$BUNDLE_IS_DIR" -eq 1 ]; then
+        find "$SCRIPT_DIR/dist/omni-asr-elan" -name "*.framework" -type d -prune -exec codesign --verify --deep --strict --verbose=2 {} \;
+    fi
+    codesign --verify --strict --verbose=2 "$BIN_PATH"
     lipo -info "$BIN_PATH" || true
 fi
 
@@ -355,6 +357,17 @@ fi
 cp "$SCRIPT_DIR/omni-asr-elan.cmdi" "$STAGE_DIR/"
 cp "$SCRIPT_DIR/omni-asr-elan.html" "$STAGE_DIR/"
 
+if [ "$OS_LABEL" = "macos" ]; then
+    cat > "$STAGE_DIR/unlock-macos.command" <<'EOF'
+#!/bin/bash
+DIR="$(cd "$(dirname "$0")" && pwd)"
+echo "Removing macOS download quarantine attribute from: $DIR"
+xattr -cr "$DIR"
+echo "Done! You can now close this window and restart ELAN."
+EOF
+    chmod +x "$STAGE_DIR/unlock-macos.command"
+fi
+
 cat > "$STAGE_DIR/INSTALL.txt" <<EOF
 Omnilingual-ASR Local Recognizer for ELAN (${OS_LABEL} - ${ARCH_LABEL})
 ===============================================================
@@ -362,13 +375,13 @@ Omnilingual-ASR Local Recognizer for ELAN (${OS_LABEL} - ${ARCH_LABEL})
 No Python, FFmpeg, or developer tools are needed to use this recognizer.
 
 1. Copy this entire folder ("${PACKAGE_NAME}") into ELAN's "extensions" folder:
-   - macOS: Right-click ELAN.app in Applications -> "Show Package Contents"
-            -> Contents/app/extensions/
+   - macOS: ~/Library/Preferences/ELAN/extensions/
+            (or ELAN.app -> Show Package Contents -> Contents/app/extensions/)
    - Linux: <ELAN installation folder>/app/extensions/
 
-2. (macOS only - first launch after downloading):
-   If macOS displays an unverified developer prompt, open System Settings ->
-   Privacy & Security -> click "Allow Anyway" (or run: xattr -cr /path/to/${PACKAGE_NAME}).
+2. (macOS only - first launch after downloading via browser):
+   Run the following command once in Terminal (or right-click -> Open "unlock-macos.command"):
+       xattr -cr ~/Library/Preferences/ELAN/extensions/${PACKAGE_NAME}
 
 3. Restart ELAN, open the "Recognizer" tab, and select:
    "Omnilingual-ASR speech recognition".

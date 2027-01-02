@@ -54,6 +54,9 @@
             <textparam level="basic" optional="true" default=""
                 info="Symbol for longer pauses inside utterances (e.g., [..] ; leave empty to disable)">long_pause_marker</textparam>
 
+            <numparam level="advanced" type="float" min="0.5" max="3.0" default="1.0"
+                info="Speech-rate pause threshold scale (1.0 = standard; higher = fewer pause markers)">pause_scale</numparam>
+
             <numparam level="advanced" type="int" min="1" max="32" default="4"
                 info="Inference batch size (number of annotations per batch)">batch_size</numparam>
 

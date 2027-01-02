@@ -13,8 +13,8 @@
 #     creating/updating target tiers via `--target-tier` /
 #     `--target-tier-template`).
 #
-# Works both when run directly under Python 3 and when compiled into a single-
-# file standalone executable via PyInstaller.
+# Works both when run directly under Python 3 and when compiled into a
+# standalone executable/folder bundle via PyInstaller.
 #
 # Optional post-processing features (controlled via CMDI or CLI flags):
 #
@@ -24,10 +24,10 @@
 #   2. Restoring English proper-noun and first-person 'I' capitalization using
 #      an offline POS-tagger + gazetteer + optional `custom_proper_nouns.txt`.
 #
-#   3. Inserting user-specified short (roughly syllable-length, e.g. `[.]`) and
+#   3. Inserting user-specified short (roughly syllable-scaled, e.g. `[.]`) and
 #      long (e.g. `[..]`) pause markers within utterances using CTC frame-level
-#      token alignments (for omniASR_CTC_* models) or RMS acoustic silence +
-#      energy-CDF alignment (for omniASR_LLM_* models).
+#      token alignments (for omniASR_CTC_* models) or speech-rate-adaptive
+#      acoustic silence + syllable alignment (for omniASR_LLM_* models).
 #
 # Offline / turnkey bundling:
 #
@@ -101,6 +101,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.parse
 import warnings
 import xml.etree.ElementTree as ET
@@ -187,12 +188,12 @@ MAX_CLIP_DUR_MS = 38000
 CHUNK_SEARCH_WINDOW_MS = 3000
 CHUNK_RMS_FRAME_MS = 50
 
-# Pause-estimation constants (matching syllable-duration conventions).
+# Pause-estimation constants (scaled relative to local articulated syllable rate).
 DEFAULT_SEC_PER_SYLLABLE = 0.22
-MIN_SEC_PER_SYLLABLE = 0.10
-MAX_SEC_PER_SYLLABLE = 0.45
-SHORT_PAUSE_SYLLABLE_MULT = 1.0
-LONG_PAUSE_SYLLABLE_MULT = 2.25
+MIN_SEC_PER_SYLLABLE = 0.13
+MAX_SEC_PER_SYLLABLE = 0.48
+SHORT_PAUSE_SYLLABLE_MULT = 1.55
+LONG_PAUSE_SYLLABLE_MULT = 3.10
 
 
 # Map official Omnilingual-ASR model cards to (family, arch, default_tokenizer).
@@ -673,17 +674,39 @@ def load_omniasr_pipeline(
 # Word-Level Timestamps & Syllable-Scaled Pause Marker Insertion
 # ===========================================================================
 
-def _count_single_word_syllables(word):
-    """Estimate spoken syllable count of a word (works for English and falls
-    back cleanly to vowel-cluster counting for non-English Latin orthographies)."""
-    w_ascii = re.sub(r"^[^a-z0-9']+|[^a-z0-9']+$", "", word.lower())
-    if re.search(r"[^\x00-\x7f]", word):
-        vowel_clusters = re.findall(
-            r"[aeiouyáéíóúàèìòùâêîôûäëïöüãõąęįǫųāēīōū]+",
-            word.lower(),
-        )
-        return max(1, len(vowel_clusters))
+def _strip_combining_marks(text):
+    """Strip Unicode combining diacritics (tone, nasal hooks, length marks) so
+    decomposed vowel+tone sequences count as a single vowel nucleus."""
+    nfd = unicodedata.normalize("NFD", text)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
+
+def _count_single_word_syllables(word):
+    """Estimate spoken syllable count of a word. Uses English orthographic
+    heuristics only for likely English words, and clean vowel-nucleus counting
+    (preserving decomposed/composed tone & nasal diacritics) otherwise."""
+    raw = word.strip()
+    if not raw:
+        return 0
+
+    # Normalize and strip combining accents/hooks so e.g. 'a\u0301' or 'i\u0328\u0301'
+    # collapses cleanly to its base vowel letter instead of splitting clusters.
+    folded = _strip_combining_marks(raw.lower())
+    # Treat glottal stops / ejectives (', ’, ʼ, ʔ) as consonant boundaries so
+    # V'V counts as two syllables rather than one diphthong cluster.
+    folded_glottal = re.sub(r"['’ʼʔ]", " ' ", folded)
+
+    has_non_ascii = bool(re.search(r"[^\x00-\x7f]", raw))
+    has_indigenous_orth = has_non_ascii or ("'" in raw[:-2] if len(raw) > 2 else False)
+
+    if has_indigenous_orth or _NLP_HELPER.is_english_token(raw) != "yes":
+        vowel_clusters = re.findall(r"[aeiouy]+", folded_glottal)
+        if vowel_clusters:
+            return max(1, len(vowel_clusters))
+        # Syllabic nasals/liquids if no orthographic vowel is present
+        return 1 if re.search(r"[a-z]", folded) else 0
+
+    w_ascii = re.sub(r"^[^a-z0-9']+|[^a-z0-9']+$", "", folded)
     w = w_ascii
     if not w or not re.search(r"[a-z]", w):
         return 0
@@ -765,6 +788,85 @@ def count_syllables(word):
         if parts:
             return max(1, sum(_count_single_word_syllables(p) for p in parts))
     return _count_single_word_syllables(w)
+
+
+def estimate_recording_noise_floor(converted_audio):
+    """Estimate the recording's background RMS noise floor (in normalized
+    float32 amplitude) across up to 10 minutes of the audio file so tightly
+    trimmed speech annotations do not mistake soft consonants for room silence."""
+    total_ms = len(converted_audio)
+    if total_ms < 200:
+        return 0.0
+
+    # Sample up to 60 evenly spaced 2-second windows across the recording
+    win_ms = min(2000, total_ms)
+    n_wins = min(60, max(1, total_ms // win_ms))
+    step_ms = max(1, (total_ms - win_ms) // max(1, n_wins - 1)) if n_wins > 1 else 0
+
+    frame_samples = int(0.02 * TARGET_SAMPLE_RATE)
+    rms_chunks = []
+    for i in range(n_wins):
+        start_ms = min(total_ms - win_ms, i * step_ms)
+        arr = clip_to_float32_numpy(converted_audio[start_ms : start_ms + win_ms])
+        nf = len(arr) // frame_samples
+        if nf > 0:
+            frames = arr[: nf * frame_samples].reshape(nf, frame_samples)
+            rms_chunks.append(np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12))
+
+    if not rms_chunks:
+        return 0.0
+
+    all_rms = np.concatenate(rms_chunks)
+    # 8th percentile captures typical inter-utterance background room tone
+    return float(np.percentile(all_rms, 8))
+
+
+def _compute_utterance_silence_mask(waveform_np, recording_noise_floor=0.0):
+    """Return `(frame_rms, silence_thresh, is_voiced)` on 20 ms frames using a
+    dB-domain threshold anchored to the utterance's vowel peaks (-26 dB) and
+    the recording's background noise floor."""
+    frame_len = int(0.02 * TARGET_SAMPLE_RATE)
+    n_frames = max(1, len(waveform_np) // frame_len)
+    trimmed = waveform_np[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(trimmed ** 2, axis=1) + 1e-12)
+
+    # Smooth with a 3-frame (60 ms) moving window so single-frame glottal/stop
+    # release transients do not shatter or prematurely cut voiced islands.
+    if n_frames >= 3:
+        padded = np.pad(rms, (1, 1), mode="edge")
+        rms_smooth = 0.25 * padded[:-2] + 0.50 * padded[1:-1] + 0.25 * padded[2:]
+    else:
+        rms_smooth = rms
+
+    p90 = float(np.percentile(rms_smooth, 90))
+    if p90 <= 1e-5:
+        return rms_smooth, 0.0, np.zeros(n_frames, dtype=bool)
+
+    # -26 dB below 90th-percentile vowel peak (~0.05x linear RMS).
+    peak_rel_thresh = p90 * 0.05
+
+    # Only use the clip's own low percentile if the clip clearly contains a
+    # bimodal speech-vs-noise floor (p10 >22 dB below p90).
+    p10 = float(np.percentile(rms_smooth, 10))
+    local_floor = (p10 * 1.6) if (p10 < p90 * 0.08) else 0.0
+    global_floor = (
+        min(recording_noise_floor * 2.2, p90 * 0.10)
+        if recording_noise_floor > 0.0
+        else 0.0
+    )
+
+    silence_thresh = max(peak_rel_thresh, local_floor, global_floor)
+    is_voiced = rms_smooth >= silence_thresh
+
+    # Add 1-frame (20 ms) onset/offset collar around voiced regions so soft
+    # fricatives, aspirates, and nasal onsets are not shaved into pause time.
+    if n_frames >= 3 and np.any(is_voiced):
+        dilated = is_voiced.copy()
+        dilated[1:] |= is_voiced[:-1]
+        dilated[:-1] |= is_voiced[1:]
+        is_voiced = dilated
+
+    return rms_smooth, silence_thresh, is_voiced
 
 
 def _extract_ctc_word_timestamps(pipeline, waveform_np, decoded_text):
@@ -959,9 +1061,14 @@ def _extract_ctc_word_timestamps(pipeline, waveform_np, decoded_text):
         return None
 
 
-def _estimate_acoustic_word_timestamps(waveform_np, decoded_text):
-    """Fallback timestamp & pause estimator for autoregressive LLM checkpoints
-    (`omniASR_LLM_*`) where CTC frame alignments do not exist."""
+def _estimate_acoustic_word_timestamps(
+    waveform_np,
+    decoded_text,
+    recording_noise_floor=0.0,
+    pause_scale=1.0,
+):
+    """Speech-rate-adaptive timestamp & pause estimator for autoregressive LLM
+    checkpoints (`omniASR_LLM_*`) where CTC frame alignments do not exist."""
     words = decoded_text.strip().split()
     if not words:
         return []
@@ -971,20 +1078,40 @@ def _estimate_acoustic_word_timestamps(waveform_np, decoded_text):
     if total_dur <= 0.05 or len(words) == 1:
         return [{"text": w, "start": 0.0, "end": total_dur} for w in words]
 
-    frame_len = int(0.02 * TARGET_SAMPLE_RATE)
-    n_frames = max(1, total_samples // frame_len)
-    trimmed = waveform_np[: n_frames * frame_len].reshape(n_frames, frame_len)
-    rms = np.sqrt(np.mean(trimmed ** 2, axis=1) + 1e-12)
+    rms, silence_thresh, is_voiced = _compute_utterance_silence_mask(
+        waveform_np, recording_noise_floor=recording_noise_floor
+    )
+    n_frames = len(rms)
+    if silence_thresh <= 0.0 or not np.any(is_voiced):
+        return [{"text": w, "start": 0.0, "end": total_dur} for w in words]
 
-    p85 = float(np.percentile(rms, 85))
-    p15 = float(np.percentile(rms, 15))
-    if p85 <= 1e-5:
-        return None
-    silence_thresh = max(p15 * 1.35, p85 * 0.14)
+    # Trim leading/trailing silence before estimating preliminary speech rate
+    voiced_idxs = np.flatnonzero(is_voiced)
+    active_span_sec = max(
+        0.04, float(voiced_idxs[-1] - voiced_idxs[0] + 1) * 0.02
+    )
+    syl_weights = [max(1, count_syllables(w)) for w in words]
+    total_syl = float(sum(syl_weights))
 
-    is_voiced = rms >= silence_thresh
+    # Pass 1: Preliminary syllable rate from raw voiced frames (resistant to
+    # consonant-closure fragmentation).
+    raw_voiced_sec = max(0.04, float(np.sum(is_voiced)) * 0.02)
+    prelim_sec_per_syl = max(
+        MIN_SEC_PER_SYLLABLE,
+        min(
+            MAX_SEC_PER_SYLLABLE,
+            0.5 * (raw_voiced_sec / total_syl)
+            + 0.5 * min(active_span_sec / total_syl, MAX_SEC_PER_SYLLABLE),
+        ),
+    )
 
-    max_closure_frames = 4
+    # Bridge consonant/ejective/glottal closures shorter than 0.90x a syllable
+    # (scaled by pause_scale, with a 130 ms physiological minimum for geminates/stops).
+    min_true_pause_sec = max(
+        0.13, 0.90 * prelim_sec_per_syl * float(pause_scale or 1.0)
+    )
+    max_closure_frames = max(6, int(round(min_true_pause_sec / 0.02)))
+
     idx = 0
     while idx < n_frames:
         if not is_voiced[idx]:
@@ -1012,8 +1139,6 @@ def _estimate_acoustic_word_timestamps(waveform_np, decoded_text):
     if not islands:
         return [{"text": w, "start": 0.0, "end": total_dur} for w in words]
 
-    syl_weights = [max(1, count_syllables(w)) for w in words]
-    total_syl = float(sum(syl_weights))
     island_durs = [max(0.02, end - start) for start, end, _ in islands]
     total_voiced_dur = float(sum(island_durs))
 
@@ -1024,7 +1149,9 @@ def _estimate_acoustic_word_timestamps(waveform_np, decoded_text):
     for w_idx, w_frac in enumerate(cum_word_fracs):
         prev_frac = 0.0 if w_idx == 0 else cum_word_fracs[w_idx - 1]
         mid_frac = 0.5 * (prev_frac + w_frac)
-        target_island = int(np.searchsorted(cum_island_fracs, mid_frac, side="left"))
+        target_island = int(
+            np.searchsorted(cum_island_fracs, mid_frac, side="left")
+        )
         target_island = min(len(islands) - 1, max(0, target_island))
         island_buckets[target_island].append(w_idx)
 
@@ -1048,15 +1175,52 @@ def _estimate_acoustic_word_timestamps(waveform_np, decoded_text):
     return aligned
 
 
+def _gap_is_acoustically_quiet(
+    waveform_np, gap_start_sec, gap_end_sec, silence_thresh, p90_rms
+):
+    """Verify that a candidate inter-word gap contains a genuine drop in
+    acoustic energy (prevents CTC token-spike gaps during continuous voicing
+    or low-contrast consonant transitions from triggering false pause markers)."""
+    if waveform_np is None or len(waveform_np) == 0 or p90_rms <= 1e-6:
+        return True
+
+    s_idx = max(0, int(round(gap_start_sec * TARGET_SAMPLE_RATE)))
+    e_idx = min(len(waveform_np), int(round(gap_end_sec * TARGET_SAMPLE_RATE)))
+    if e_idx - s_idx < int(0.04 * TARGET_SAMPLE_RATE):
+        return False
+
+    seg = waveform_np[s_idx:e_idx]
+    frame_len = int(0.02 * TARGET_SAMPLE_RATE)
+    nf = len(seg) // frame_len
+    if nf <= 0:
+        seg_rms = float(np.sqrt(np.mean(seg ** 2) + 1e-12))
+        return seg_rms <= max(silence_thresh * 1.35, p90_rms * 0.08)
+
+    frames = seg[: nf * frame_len].reshape(nf, frame_len)
+    f_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    # Require at least 65% of the gap's frames to be quiet and the median energy
+    # of the gap to sit well below active speech (-22 dB vs p90).
+    quiet_ceil = max(silence_thresh * 1.25, p90_rms * 0.07)
+    frac_quiet = float(np.mean(f_rms <= quiet_ceil))
+    median_rms = float(np.median(f_rms))
+    return frac_quiet >= 0.65 and median_rms <= max(
+        silence_thresh * 1.15, p90_rms * 0.08
+    )
+
+
 def build_token_stream_with_pauses(
     raw_text,
     aligned_words=None,
     short_pause_marker="",
     long_pause_marker="",
+    waveform_np=None,
+    recording_noise_floor=0.0,
+    pause_scale=1.0,
 ):
     """Build an ordered stream of `("word", str)` and `("pause", str)` items,
     inserting `short_pause_marker` and/or `long_pause_marker` at inter-word
-    gaps scaled to the utterance's articulated syllable rate."""
+    gaps that are both acoustically quiet and long relative to the utterance's
+    articulated syllable rate."""
     clean_text = (raw_text or "").strip()
     if not clean_text:
         return []
@@ -1082,17 +1246,32 @@ def build_token_stream_with_pauses(
     else:
         sec_per_syl = DEFAULT_SEC_PER_SYLLABLE
 
-    short_min = SHORT_PAUSE_SYLLABLE_MULT * sec_per_syl
-    long_min = LONG_PAUSE_SYLLABLE_MULT * sec_per_syl
+    scale = max(0.5, float(pause_scale or 1.0))
+    short_min = SHORT_PAUSE_SYLLABLE_MULT * sec_per_syl * scale
+    long_min = LONG_PAUSE_SYLLABLE_MULT * sec_per_syl * scale
+
+    silence_thresh = 0.0
+    p90_rms = 0.0
+    if waveform_np is not None and len(waveform_np) > 0:
+        rms_arr, silence_thresh, _ = _compute_utterance_silence_mask(
+            waveform_np, recording_noise_floor=recording_noise_floor
+        )
+        if len(rms_arr) > 0:
+            p90_rms = float(np.percentile(rms_arr, 90))
 
     stream = []
     for idx, w in enumerate(aligned_words):
         if idx > 0:
-            gap = float(w["start"]) - float(aligned_words[idx - 1]["end"])
-            if long_pause_marker and gap > long_min:
-                stream.append(("pause", long_pause_marker))
-            elif short_pause_marker and gap >= short_min:
-                stream.append(("pause", short_pause_marker))
+            prev_end = float(aligned_words[idx - 1]["end"])
+            cur_start = float(w["start"])
+            gap = cur_start - prev_end
+            if gap >= short_min and _gap_is_acoustically_quiet(
+                waveform_np, prev_end, cur_start, silence_thresh, p90_rms
+            ):
+                if long_pause_marker and gap >= long_min:
+                    stream.append(("pause", long_pause_marker))
+                elif short_pause_marker:
+                    stream.append(("pause", short_pause_marker))
         stream.append(("word", w["text"]))
 
     return stream
@@ -1858,7 +2037,7 @@ class ElanTranscriptDocument:
         reference tiers (`REF_ANNOTATION` inheriting time bounds from ancestor
         annotations).
       - Updating existing tiers in place **without** changing `ANNOTATION_ID`s
-        or `TIME_SLOT_ID`s (so dependent child tiers never break), as well as
+        or `TIME_SLOT_ID`s (so dependent child tiers do not break), as well as
         creating or updating separate target tiers."""
 
     def __init__(self, eaf_path):
@@ -2039,7 +2218,7 @@ class ElanTranscriptDocument:
         while f"ts{self.max_ts_num}" in self.time_slots:
             self.max_ts_num += 1
         ts_id = f"ts{self.max_ts_num}"
-        ts_el = ET.SubElement(
+        ET.SubElement(
             self.time_order_elem,
             "TIME_SLOT",
             {"TIME_SLOT_ID": ts_id, "TIME_VALUE": str(int(round(time_ms)))},
@@ -2480,7 +2659,14 @@ def transcribe_batch(pipeline, audio_arrays, language_code=""):
                             pass
 
 
-def align_utterance_words(pipeline, family, waveform_np, decoded_text):
+def align_utterance_words(
+    pipeline,
+    family,
+    waveform_np,
+    decoded_text,
+    recording_noise_floor=0.0,
+    pause_scale=1.0,
+):
     """Obtain word-level timestamps `[start, end]` (in seconds) for `decoded_text`."""
     if not decoded_text or len(decoded_text.split()) < 2:
         return None
@@ -2494,7 +2680,12 @@ def align_utterance_words(pipeline, family, waveform_np, decoded_text):
         if ctc_words and len(ctc_words) >= 2:
             return ctc_words
 
-    return _estimate_acoustic_word_timestamps(waveform_np, decoded_text)
+    return _estimate_acoustic_word_timestamps(
+        waveform_np,
+        decoded_text,
+        recording_noise_floor=recording_noise_floor,
+        pause_scale=pause_scale,
+    )
 
 
 # ===========================================================================
@@ -2821,6 +3012,7 @@ def run_transcription_jobs(
     english_open_tag,
     english_close_tag,
     capitalize_mode,
+    pause_scale=1.0,
 ):
     """Run batched Omnilingual-ASR inference + pause alignment + English
     post-processing across all `(tier_label, annotations)` items in `tier_jobs`."""
@@ -2830,6 +3022,10 @@ def run_transcription_jobs(
         for t_idx, (_, anns) in enumerate(tier_jobs)
         for a_idx in range(len(anns))
     }
+
+    recording_noise_floor = (
+        estimate_recording_noise_floor(converted_audio) if want_pauses else 0.0
+    )
 
     total_annotations = sum(len(anns) for _, anns in tier_jobs)
     audio_len_ms = len(converted_audio)
@@ -2894,6 +3090,8 @@ def run_transcription_jobs(
                     family=family,
                     waveform_np=wav_np,
                     decoded_text=cleaned,
+                    recording_noise_floor=recording_noise_floor,
+                    pause_scale=pause_scale,
                 )
 
             stream = build_token_stream_with_pauses(
@@ -2901,6 +3099,9 @@ def run_transcription_jobs(
                 aligned_words=aligned_words,
                 short_pause_marker=short_pause_marker,
                 long_pause_marker=long_pause_marker,
+                waveform_np=wav_np,
+                recording_noise_floor=recording_noise_floor,
+                pause_scale=pause_scale,
             )
             if stream:
                 chunk_streams[(t_idx, a_idx)].extend(stream)
@@ -2955,6 +3156,11 @@ def main():
         capitalize_mode = params.get("capitalize_english", "Off").strip()
         short_pause_marker = html.unescape(params.get("short_pause_marker", "")).strip()
         long_pause_marker = html.unescape(params.get("long_pause_marker", "")).strip()
+
+        try:
+            pause_scale = max(0.5, float(params.get("pause_scale", "1.0")))
+        except ValueError:
+            pause_scale = 1.0
 
         try:
             batch_size = max(1, int(params.get("batch_size", "4")))
@@ -3042,6 +3248,7 @@ def main():
         language_code = (args.language or "").strip()
         requested_device = (args.device or "auto").strip()
         batch_size = max(1, int(args.batch_size))
+        pause_scale = max(0.5, float(getattr(args, "pause_scale", 1.0)))
 
         english_open_tag = html.unescape(args.english_open_tag or "").strip()
         english_close_tag = html.unescape(args.english_close_tag or "").strip()
@@ -3118,6 +3325,7 @@ def main():
             english_open_tag=english_open_tag,
             english_close_tag=english_close_tag,
             capitalize_mode=capitalize_mode,
+            pause_scale=pause_scale,
         )
 
     # Write AVATecH XML tier output if requested (always in ELAN GUI mode;
